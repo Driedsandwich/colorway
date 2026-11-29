@@ -316,6 +316,30 @@ test('saved result bytes per task stop at 60 MiB', async t => {
   assert.equal(metadata.files.reduce((sum, file) => sum + file.bytes, 0) <= 60 * MIB, true);
 });
 
+test('result nesting deeper than 32 levels is not followed', async t => {
+  const f = await fixture(t);
+  f.fake.state.results = id => {
+    let value = { url: `${f.fake.base}/deep/${id}.png` };
+    for (let i = 0; i < 40; i++) value = { next: value };
+    return value;
+  };
+  const cookie = await login(f);
+  const accepted = await submit(f, cookie, await uploadId(f, cookie));
+  const job = await finished(f, cookie, accepted.value.id);
+  assert.equal(job.status, 'error');
+  assert.equal(f.fetched.some(url => url.includes('/deep/')), false, 'a URL below the depth limit was fetched');
+});
+
+test('IP-literal hosts stay refused even when a configured suffix would match them', async t => {
+  const f = await fixture(t, { env: { YOUCAM_ASSET_HOSTS: '0.0.1,example-cdn.test' } });
+  f.fake.state.results = id => ({ ip: 'https://127.0.0.1/r.png', ok: `https://a.example-cdn.test/r/${id}.png` });
+  const cookie = await login(f);
+  const accepted = await submit(f, cookie, await uploadId(f, cookie));
+  await finished(f, cookie, accepted.value.id);
+  assert.equal(f.fetched.some(url => url.startsWith('https://127.0.0.1/')), false, 'an IP-literal URL was fetched');
+  assert.equal(f.fetched.some(url => url.startsWith('https://a.example-cdn.test/')), true);
+});
+
 // --- Capacity ----------------------------------------------------------------------------------
 
 test('stored photos are capped at one hundred', async t => {
@@ -399,7 +423,7 @@ test('an invalid LIVE_TASK_LIMIT stops the server from starting', async t => {
       /LIVE_TASK_LIMIT/, value);
   }
   const ok = await f.createApplication({ ...f.fullEnv, DATA_DIR: join(dirname(f.dataDir), 'ok-limit'), LIVE_TASK_LIMIT: '5' });
-  await ok.close();
+  await ok.close().catch(error => { if (error.code !== 'ERR_SERVER_NOT_RUNNING') throw error; });
 });
 
 test('mock mode has no live daily cap', async t => {

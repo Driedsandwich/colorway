@@ -11,8 +11,16 @@ const ROOT = dirname(fileURLToPath(import.meta.url));
 const COOKIE = 'youcam_session';
 const IMAGE_TYPES = { 'image/jpeg': '.jpg', 'image/png': '.png' };
 const SWEEP_INTERVAL_MS = 10 * 60 * 1000;
+const MIB = 1024 * 1024;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_KEY_LIMIT = 10, LOGIN_GLOBAL_LIMIT = 100;
+const MAX_UPLOADS = 100, MAX_UPLOAD_BYTES = 200 * MIB;
+const MAX_WAITING = 32;
+const MAX_RESULT_STORE_BYTES = 500 * MIB;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-function fail(status, message) { return Object.assign(new Error(message), { status }); }
+function fail(status, message, headers) { return Object.assign(new Error(message), { status, ...(headers ? { headers } : {}) }); }
+const busy = message => fail(429, message, { 'Retry-After': '60' });
 function within(parent, child) {
   const path = relative(parent, child);
   return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path));
@@ -55,6 +63,9 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
   if (!Number.isFinite(retentionHours) || retentionHours <= 0) throw new Error('RETENTION_HOURS must be a positive number.');
   const retentionMs = retentionHours * 60 * 60 * 1000;
   const trustProxy = env.TRUST_PROXY === '1';
+  const liveLimitText = env.LIVE_TASK_LIMIT === undefined ? '100' : String(env.LIVE_TASK_LIMIT).trim();
+  const liveLimit = /^\d+$/.test(liveLimitText) ? Number(liveLimitText) : NaN;
+  if (!Number.isSafeInteger(liveLimit) || liveLimit < 1) throw new Error('LIVE_TASK_LIMIT must be a positive integer.');
   if (!env.DATA_DIR || !isAbsolute(env.DATA_DIR)) throw new Error('DATA_DIR must be an absolute path outside the project.');
   const root = await realpath(ROOT);
   const requested = resolve(env.DATA_DIR);
@@ -72,12 +83,19 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
   }
   if (within(root, resolve(ancestor, ...suffix))) throw new Error('DATA_DIR must be outside the project.');
   const client = createYouCamClient({ mode, apiKey: env.YOUCAM_API_KEY, baseUrl: env.YOUCAM_BASE_URL,
-    dataDir: requested, fetchImpl, pollOptions });
+    dataDir: requested, fetchImpl, pollOptions, assetHosts: env.YOUCAM_ASSET_HOSTS });
   await mkdir(join(requested, 'photos'), { recursive: true, mode: 0o700 });
   const dataDir = await realpath(requested);
   const photosDir = join(dataDir, 'photos'), resultsDir = join(dataDir, 'results');
   const secret = env.SESSION_SECRET || randomBytes(32).toString('hex');
   const uploads = new Map(), jobs = new Map(), colorways = new Map(), waiting = [], active = new Set();
+  // Live jobs accepted whose usage record has not been written and that have not finished.
+  const pendingLive = new Set();
+  // Uploads being written: counted against the limits before the first await so concurrent uploads cannot overshoot.
+  const reserved = { count: 0, bytes: 0 };
+  // Failed logins inside the window: per client key and across all clients (a success clears only the key).
+  const loginFailures = new Map();
+  let globalFailures = [];
   const usagePath = join(dataDir, 'usage.jsonl');
   const usage = [];
   try {
@@ -92,6 +110,28 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
   } catch (error) { if (error.code !== 'ENOENT') throw new Error('Unable to read usage.jsonl.'); }
 
   const sign = text => createHmac('sha256', secret).update(text).digest('base64url');
+  function loginKey(req) {
+    const forwarded = req.headers['x-forwarded-for'];
+    if (trustProxy && forwarded !== undefined) return String(forwarded).split(',').at(-1).trim();
+    return req.socket.remoteAddress ?? 'unknown';
+  }
+  function pruneLogins(now) {
+    const limit = now - LOGIN_WINDOW_MS;
+    globalFailures = globalFailures.filter(time => time > limit);
+    for (const [key, times] of loginFailures) {
+      const kept = times.filter(time => time > limit);
+      if (kept.length) loginFailures.set(key, kept); else loginFailures.delete(key);
+    }
+  }
+  // Seconds until the relevant oldest failure leaves the window, or 0 when the client may try.
+  function loginWait(key, now) {
+    pruneLogins(now);
+    const own = loginFailures.get(key) ?? [];
+    const until = [];
+    if (own.length >= LOGIN_KEY_LIMIT) until.push(own[0] + LOGIN_WINDOW_MS);
+    if (globalFailures.length >= LOGIN_GLOBAL_LIMIT) until.push(globalFailures[0] + LOGIN_WINDOW_MS);
+    return until.length ? Math.max(1, Math.ceil((Math.max(...until) - now) / 1000)) : 0;
+  }
   function authenticated(req) {
     const cookie = req.headers.cookie?.split(';').map(part => part.trim()).find(part => part.startsWith(`${COOKIE}=`));
     const [payload, signature, extra] = (cookie?.slice(COOKIE.length + 1) ?? '').split('.');
@@ -109,6 +149,23 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       failedTasks: usage.filter(entry => entry.status === 'error').length, unknownTasks: unknown.length,
       estimatedUnits: units(successful), unknownEstimatedUnits: units(unknown),
       tasksWithUnknownUnitCost: successful.filter(entry => entry.estimatedUnits === null).length };
+  }
+  const resultBytes = () => [...jobs.values()].reduce((total, job) => total + (job.savedBytes ?? 0), 0);
+  const sumBytes = files => (files ?? []).reduce((total, file) => total + (Number.isFinite(file.bytes) ? file.bytes : 0), 0);
+  // Called after the usual 400/422 validation. `count` is how many tasks the request would add.
+  function checkCapacity(count) {
+    if (waiting.length + count > MAX_WAITING) throw busy('The task queue is full. Try again later.');
+    if (resultBytes() >= MAX_RESULT_STORE_BYTES) throw busy('Stored results are full. Try again later.');
+    if (mode === 'live') {
+      const since = Date.now() - DAY_MS;
+      const recent = usage.filter(entry => Date.parse(entry.time) > since).length;
+      if (recent + pendingLive.size + count > liveLimit) throw busy('Daily live task limit reached.');
+    }
+  }
+  function enqueue(job) {
+    job.createdAt = Date.now();
+    if (mode === 'live') pendingLive.add(job.id);
+    jobs.set(job.id, job); waiting.push(job);
   }
   function view(job) {
     return { id: job.id, feature: job.feature, status: job.status, progress: job.status,
@@ -136,12 +193,13 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       job.status = 'saving';
       const saved = await client.saveResults(taskId, task.results);
       job.saved = saved;
+      job.savedBytes = sumBytes(saved.files);
       job.results = [...saved.files, { name: 'metadata.json', contentType: 'application/json' }].map(file => ({
         ...file, url: `/api/results/${job.id}/${file.name}`,
       }));
     } catch (error) {
       if (error.code === 'TASK_FAILED') finalStatus = 'error';
-      if (error.savedResults?.directory) job.leftover = error.savedResults.directory;
+      if (error.savedResults?.directory) { job.leftover = error.savedResults.directory; job.savedBytes = sumBytes(error.savedResults.files); }
       errorMessage = error instanceof YouCamError ? error.message : 'Task could not be completed.';
       if (providerSucceeded) errorMessage += ' Provider completed the task, so estimated units still apply.';
     } finally {
@@ -155,6 +213,8 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
           errorMessage = 'Usage log could not be saved. Check DATA_DIR permissions.';
         }
       }
+      // No await between the usage record and this line, so a job is never counted twice.
+      pendingLive.delete(job.id);
     }
     // Publish a terminal state only after its usage record has been flushed.
     job.status = errorMessage ? 'error' : 'success';
@@ -234,7 +294,7 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-    const send = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+    const send = (status, value, headers = {}) => { res.writeHead(status, { 'Content-Type': 'application/json', ...headers }); res.end(JSON.stringify(value)); };
     try {
       const url = new URL(req.url, 'http://localhost');
       const path = url.pathname;
@@ -244,7 +304,15 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       }
       if (req.method === 'POST' && path === '/login') {
         const input = await jsonBody(req);
-        if (typeof input.passcode !== 'string' || !same(input.passcode, env.APP_PASSCODE)) throw fail(401, 'Incorrect passcode.');
+        const key = loginKey(req), now = Date.now();
+        const wait = loginWait(key, now);
+        if (wait) throw fail(429, 'Too many login attempts. Try again later.', { 'Retry-After': String(wait) });
+        if (typeof input.passcode !== 'string' || !same(input.passcode, env.APP_PASSCODE)) {
+          globalFailures.push(now);
+          loginFailures.set(key, [...(loginFailures.get(key) ?? []), now]);
+          throw fail(401, 'Incorrect passcode.');
+        }
+        loginFailures.delete(key);
         const secure = req.socket.encrypted || (trustProxy && String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim() === 'https');
         const payload = Buffer.from(JSON.stringify({ exp: Date.now() + 24 * 60 * 60 * 1000, nonce: randomUUID() })).toString('base64url');
         res.setHeader('Set-Cookie', `${COOKIE}=${payload}.${sign(payload)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${secure ? '; Secure' : ''}`);
@@ -257,11 +325,18 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
         if (!IMAGE_TYPES[contentType]) throw fail(415, 'Use a JPEG or PNG photo.');
         const bytes = await body(req, MAX_IMAGE_BYTES);
         if (!imageMatches(bytes, contentType)) throw fail(400, 'Photo bytes do not match the image type.');
+        const stored = [...uploads.values()].reduce((total, item) => total + item.size, 0);
+        if (uploads.size + reserved.count >= MAX_UPLOADS || stored + reserved.bytes + bytes.length > MAX_UPLOAD_BYTES) {
+          throw busy('Too many stored photos. Try again later.');
+        }
         const uploadId = randomUUID();
         const fileName = `${uploadId}${IMAGE_TYPES[contentType]}`;
         const photoPath = join(dataDir, 'photos', fileName);
-        await writeFile(photoPath, bytes, { mode: 0o600 });
-        uploads.set(uploadId, { path: photoPath, contentType, fileName, createdAt: Date.now() });
+        reserved.count++; reserved.bytes += bytes.length;
+        try {
+          await writeFile(photoPath, bytes, { mode: 0o600 });
+          uploads.set(uploadId, { path: photoPath, contentType, fileName, size: bytes.length, createdAt: Date.now() });
+        } finally { reserved.count--; reserved.bytes -= bytes.length; }
         send(201, { uploadId }); return;
       }
       if (req.method === 'POST' && path === '/api/tasks') {
@@ -271,16 +346,18 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
         if (!uploads.has(input.uploadId)) throw fail(400, 'Upload a photo first.');
         if (mode === 'live' && !feature.liveSupported) throw fail(422, 'TODO: verify this feature before live use. See /api/features.');
         try { feature.buildRequest('validation-only', input.options ?? {}); } catch { throw fail(400, 'Invalid feature options. See the feature documentation.'); }
-        const job = { id: randomUUID(), feature: input.feature, uploadId: input.uploadId, options: input.options ?? {}, status: 'queued', createdAt: Date.now() };
-        jobs.set(job.id, job); waiting.push(job);
+        checkCapacity(1);
+        const job = { id: randomUUID(), feature: input.feature, uploadId: input.uploadId, options: input.options ?? {}, status: 'queued' };
+        enqueue(job);
         send(202, view(job)); drain(); return;
       }
       if (req.method === 'POST' && path === '/api/colorways') {
         const input = await jsonBody(req);
         const plan = planColorway(input, { hasUpload: id => typeof id === 'string' && uploads.has(id), mode });
+        checkCapacity(plan.jobs.length);
         const colorway = newColorway(randomUUID(), plan.color, plan.jobs);
         colorways.set(colorway.id, colorway);
-        for (const job of plan.jobs) { job.createdAt = Date.now(); jobs.set(job.id, job); waiting.push(job); }
+        for (const job of plan.jobs) enqueue(job);
         send(202, colorwayCreated(colorway, jobs)); drain(); return;
       }
       const colorway = /^\/api\/colorways\/([\w-]+)$/.exec(path);
@@ -315,7 +392,7 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       }
       throw fail(404, 'Not found.');
     } catch (error) {
-      if (!res.headersSent) send(error.status ?? 500, { error: error.status ? error.message : 'Server request failed.' });
+      if (!res.headersSent) send(error.status ?? 500, { error: error.status ? error.message : 'Server request failed.' }, error.headers);
       else res.end();
     }
   });
