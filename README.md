@@ -93,11 +93,37 @@ checks continue to work. See "Running on Cloud Run".
 | `PORT` | Port number, default `8787`. |
 | `HOST` | Address to listen on, default `127.0.0.1`. Use `0.0.0.0` inside a container. |
 | `RETENTION_HOURS` | Hours to keep photos and results, default `24`. Must be a positive number; otherwise the server refuses to start. |
-| `TRUST_PROXY` | Set to `1` behind a proxy that ends TLS: the login cookie then gets `Secure` when `x-forwarded-proto` is `https`. Unset by default. |
+| `TRUST_PROXY` | Set to `1` behind a proxy that ends TLS: the login cookie then gets `Secure` when `x-forwarded-proto` is `https`, and login throttling identifies a client by the last `x-forwarded-for` entry (the one your proxy added). Unset by default. |
 | `YOUCAM_BASE_URL` | Default `https://yce-api-01.makeupar.com`; tests use a local fake server. |
+| `LIVE_TASK_LIMIT` | Live mode only. Most live tasks accepted in any 24 hours, counting tasks still running. A positive whole number, default `100`; anything else and the server refuses to start. |
+| `YOUCAM_ASSET_HOSTS` | Comma-separated host name suffixes (for example `example.com`) the server may download results from and upload photos to, besides the API's own address. Replaces the default list `makeupar.com`, `perfectcorp.com`, `amazonaws.com`. Empty or unset means the default; an invalid entry makes the server refuse to start. |
 
 No `.env` file is automatically loaded. Supply secrets securely in the server's
 environment, never in source files, URLs, shell history, or browser JavaScript.
+
+## Limits
+
+- **Login:** at most 10 wrong passcodes per client and 100 across all clients in any
+  15 minutes. After that, logins (even with the right passcode) get `429` with a
+  `Retry-After` header until the oldest failure ages out. A successful login clears that
+  client's count.
+- **Provider addresses:** upload and result addresses supplied by the provider are used
+  only if they are on the API's own address or an `https` address on an allowed host
+  (see `YOUCAM_ASSET_HOSTS`), with no embedded credentials, no custom port, and no IP
+  address. Other addresses are not contacted. The allowed result hosts were set from the
+  provider's documentation; if live result downloads are refused, set
+  `YOUCAM_ASSET_HOSTS` to the host your results come from.
+- **Results per task:** at most 8 downloads, 50 MiB per file and 60 MiB in total, 30
+  seconds per download and 120 seconds for the whole task, and result lists nested no
+  deeper than 32 levels. Anything beyond that is skipped and recorded in `metadata.json`.
+- **Capacity:** at most 100 stored photos and 200 MiB of stored photos at once; at most
+  4 running and 32 waiting tasks (a ColorWay that does not fit is refused as a whole);
+  no new tasks while saved results total 500 MiB or more; and `LIVE_TASK_LIMIT` live
+  tasks per 24 hours. A refused request gets `429` with `Retry-After: 60`.
+- **Scope:** counters are kept in the server's memory, so a restart resets the login and
+  capacity counters (the daily live limit is rebuilt from `usage.jsonl`), and several
+  instances each count on their own. Host names are not resolved before downloading, so
+  an allowed host that points at a private address is not detected.
 
 ## Running on Cloud Run
 
