@@ -16,7 +16,8 @@ const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_KEY_LIMIT = 10, LOGIN_GLOBAL_LIMIT = 100;
 const MAX_UPLOADS = 100, MAX_UPLOAD_BYTES = 200 * MIB;
 const MAX_WAITING = 32;
-const MAX_RESULT_STORE_BYTES = 500 * MIB;
+const MAX_RESULT_STORE_BYTES = 300 * MIB;
+const UNKNOWN_UNITS = 20;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function fail(status, message, headers) { return Object.assign(new Error(message), { status, ...(headers ? { headers } : {}) }); }
@@ -66,6 +67,14 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
   const liveLimitText = env.LIVE_TASK_LIMIT === undefined ? '100' : String(env.LIVE_TASK_LIMIT).trim();
   const liveLimit = /^\d+$/.test(liveLimitText) ? Number(liveLimitText) : NaN;
   if (!Number.isSafeInteger(liveLimit) || liveLimit < 1) throw new Error('LIVE_TASK_LIMIT must be a positive integer.');
+  const positiveInteger = (value, fallback, name) => {
+    const text = value === undefined ? fallback : String(value).trim();
+    const number = /^\d+$/.test(text) ? Number(text) : NaN;
+    if (!Number.isSafeInteger(number) || number < 1) throw new Error(`${name} must be a positive integer.`);
+    return number;
+  };
+  const unitLimit = positiveInteger(env.LIVE_UNIT_LIMIT, '100', 'LIVE_UNIT_LIMIT');
+  const proxyHops = positiveInteger(env.TRUST_PROXY_HOPS, '1', 'TRUST_PROXY_HOPS');
   if (!env.DATA_DIR || !isAbsolute(env.DATA_DIR)) throw new Error('DATA_DIR must be an absolute path outside the project.');
   const root = await realpath(ROOT);
   const requested = resolve(env.DATA_DIR);
@@ -89,8 +98,9 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
   const photosDir = join(dataDir, 'photos'), resultsDir = join(dataDir, 'results');
   const secret = env.SESSION_SECRET || randomBytes(32).toString('hex');
   const uploads = new Map(), jobs = new Map(), colorways = new Map(), waiting = [], active = new Set();
-  // Live jobs accepted whose usage record has not been written and that have not finished.
-  const pendingLive = new Set();
+  // Live jobs accepted whose usage record has not been written and that have not finished (job id -> estimated units).
+  const pendingLive = new Map();
+  const unitsOf = feature => feature.estimatedUnits ?? UNKNOWN_UNITS;
   // Uploads being written: counted against the limits before the first await so concurrent uploads cannot overshoot.
   const reserved = { count: 0, bytes: 0 };
   // Failed logins inside the window: per client key and across all clients (a success clears only the key).
@@ -112,7 +122,10 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
   const sign = text => createHmac('sha256', secret).update(text).digest('base64url');
   function loginKey(req) {
     const forwarded = req.headers['x-forwarded-for'];
-    if (trustProxy && forwarded !== undefined) return String(forwarded).split(',').at(-1).trim();
+    if (trustProxy && forwarded !== undefined) {
+      const entries = String(forwarded).split(',').map(entry => entry.trim());
+      return entries[Math.max(0, entries.length - proxyHops)];
+    }
     return req.socket.remoteAddress ?? 'unknown';
   }
   function pruneLogins(now) {
@@ -152,19 +165,25 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
   }
   const resultBytes = () => [...jobs.values()].reduce((total, job) => total + (job.savedBytes ?? 0), 0);
   const sumBytes = files => (files ?? []).reduce((total, file) => total + (Number.isFinite(file.bytes) ? file.bytes : 0), 0);
-  // Called after the usual 400/422 validation. `count` is how many tasks the request would add.
-  function checkCapacity(count) {
+  // Called after the usual 400/422 validation. `features` are the features of the tasks the request would add.
+  function checkCapacity(features) {
+    const count = features.length;
     if (waiting.length + count > MAX_WAITING) throw busy('The task queue is full. Try again later.');
     if (resultBytes() >= MAX_RESULT_STORE_BYTES) throw busy('Stored results are full. Try again later.');
     if (mode === 'live') {
       const since = Date.now() - DAY_MS;
       const recent = usage.filter(entry => Date.parse(entry.time) > since).length;
       if (recent + pendingLive.size + count > liveLimit) throw busy('Daily live task limit reached.');
+      const recentUnits = usage.filter(entry => Date.parse(entry.time) > since)
+        .reduce((total, entry) => total + (entry.estimatedUnits ?? UNKNOWN_UNITS), 0);
+      const pendingUnits = [...pendingLive.values()].reduce((total, units) => total + units, 0);
+      const newUnits = features.reduce((total, feature) => total + unitsOf(feature), 0);
+      if (recentUnits + pendingUnits + newUnits > unitLimit) throw busy('Daily live unit limit reached.');
     }
   }
   function enqueue(job) {
     job.createdAt = Date.now();
-    if (mode === 'live') pendingLive.add(job.id);
+    if (mode === 'live') pendingLive.set(job.id, unitsOf(FEATURES[job.feature]));
     jobs.set(job.id, job); waiting.push(job);
   }
   function view(job) {
@@ -346,7 +365,7 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
         if (!uploads.has(input.uploadId)) throw fail(400, 'Upload a photo first.');
         if (mode === 'live' && !feature.liveSupported) throw fail(422, 'TODO: verify this feature before live use. See /api/features.');
         try { feature.buildRequest('validation-only', input.options ?? {}); } catch { throw fail(400, 'Invalid feature options. See the feature documentation.'); }
-        checkCapacity(1);
+        checkCapacity([feature]);
         const job = { id: randomUUID(), feature: input.feature, uploadId: input.uploadId, options: input.options ?? {}, status: 'queued' };
         enqueue(job);
         send(202, view(job)); drain(); return;
@@ -354,7 +373,7 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       if (req.method === 'POST' && path === '/api/colorways') {
         const input = await jsonBody(req);
         const plan = planColorway(input, { hasUpload: id => typeof id === 'string' && uploads.has(id), mode });
-        checkCapacity(plan.jobs.length);
+        checkCapacity(plan.jobs.map(job => FEATURES[job.feature]));
         const colorway = newColorway(randomUUID(), plan.color, plan.jobs);
         colorways.set(colorway.id, colorway);
         for (const job of plan.jobs) enqueue(job);
