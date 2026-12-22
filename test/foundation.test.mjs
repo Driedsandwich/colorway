@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createHmac } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -222,9 +221,10 @@ test('every API route is gated; signed sessions reject tampering and expiry', as
   const cookie = await login(app);
   assert.equal((await app.request('/api/features', { cookie })).status, 200);
   assert.equal((await app.request('/api/features', { cookie: `${cookie}tampered` })).status, 401);
-  const expired = Buffer.from(JSON.stringify({ exp: Date.now() - 1000 })).toString('base64url');
-  const signature = createHmac('sha256', SECRET).update(expired).digest('base64url');
-  assert.equal((await app.request('/api/features', { cookie: `youcam_session=${expired}.${signature}` })).status, 401);
+  const later = Date.now() + 25 * 3600_000;
+  const clock = t.mock.method(Date, 'now', () => later);
+  try { assert.equal((await app.request('/api/features', { cookie })).status, 401); }
+  finally { clock.mock.restore(); }
 });
 
 test('live nail flow sends Bearer only to API, saves all results immediately and reloads usage', async t => {
@@ -358,7 +358,8 @@ test('hostile upstream errors and downloaded credential echoes never reach app r
 test('seven tasks wait behind the four-task queue and all run without a usage cap', async t => {
   const fake = await fakeYouCam(t, 'hold'), f = await fixture(t);
   const app = await f.start({ MODE: 'live', YOUCAM_API_KEY: KEY, YOUCAM_BASE_URL: fake.base }, {
-    fetchImpl: localFetch, pollOptions: { initialDelayMs: 5, maxDelayMs: 10, timeoutMs: 1500 },
+    fetchImpl: localFetch,
+    pollOptions: { initialDelayMs: 5, maxDelayMs: 10, timeoutMs: 1500 },
   });
   const cookie = await login(app), uploadId = await upload(app, cookie);
   const ids = await Promise.all(Array.from({ length: 7 }, () => submit(app, cookie, uploadId)));
