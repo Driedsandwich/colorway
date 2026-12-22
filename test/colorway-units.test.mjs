@@ -99,7 +99,8 @@ async function fixture(t, { env = {}, mode = 'live', usage, pollOptions = {} } =
   };
   const fullEnv = { MODE: mode, APP_PASSCODE: PASSCODE, SESSION_SECRET: SECRET, DATA_DIR: dataDir,
     YOUCAM_API_KEY: KEY, YOUCAM_BASE_URL: fake.base, ...env };
-  const start = () => createApplication(fullEnv, { fetchImpl, pollOptions: { initialDelayMs: 5, maxDelayMs: 10, timeoutMs: 20_000, ...pollOptions } });
+  const start = () => createApplication(fullEnv, { fetchImpl,
+    pollOptions: { initialDelayMs: 5, maxDelayMs: 10, timeoutMs: 20_000, ...pollOptions } });
   const app = await start();
   t.after(async () => {
     fake.state.release = true;
@@ -183,7 +184,11 @@ test('the default unit limit admits five 20-unit tasks and refuses the sixth', a
   f.fake.state.hold = true;
   const cookie = await login(f), id = await uploadId(f, cookie);
   const statuses = [];
-  for (let i = 0; i < 6; i++) statuses.push((await facial(f, cookie, id)).status);
+  for (let i = 0; i < 6; i++) {
+    const response = await facial(f, cookie, id);
+    statuses.push(response.status);
+    if (i === 5) assert.match(response.value.error, /unit/i);
+  }
   assert.deepEqual(statuses, [202, 202, 202, 202, 202, 429]);
   assert.equal((await submit(f, cookie, id)).status, 429, 'a 1-unit task does not fit either');
   f.fake.state.release = true;
@@ -213,6 +218,31 @@ test('a ColorWay is refused when its units do not fit', async t => {
   const one = await f.request('/api/colorways', { method: 'POST', cookie, json: { color: '#C8102E', surfaces: { nail: { uploadId: id } } } });
   assert.equal(one.status, 202);
   f.fake.state.release = true;
+});
+
+test('completed live usage counts during a write interruption and is saved on recovery', async t => {
+  const f = await fixture(t, { env: { LIVE_UNIT_LIMIT: '21', LIVE_TASK_LIMIT: '2' } });
+  const cookie = await login(f), id = await uploadId(f, cookie);
+  const usagePath = join(f.dataDir, 'usage.jsonl');
+  await mkdir(usagePath);
+  const first = await facial(f, cookie, id);
+  assert.equal(first.status, 202);
+  assert.match((await finished(f, cookie, first.value.id)).error, /usage log/i);
+  assert.equal((await f.request('/api/usage', { cookie })).value.estimatedUnits, 20);
+  const refused = await facial(f, cookie, id);
+  assert.equal(refused.status, 429);
+  assert.match(refused.value.error, /unit/i);
+
+  await rm(usagePath, { recursive: true });
+  const second = await submit(f, cookie, id);
+  assert.equal(second.status, 202);
+  assert.equal((await finished(f, cookie, second.value.id)).status, 'success');
+  const exhausted = await submit(f, cookie, id);
+  assert.equal(exhausted.status, 429);
+  assert.match(exhausted.value.error, /task limit/i);
+  const rows = (await readFile(usagePath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(row => row.estimatedUnits), [20, 1]);
+  assert.equal((await f.request('/api/usage', { cookie })).value.estimatedUnits, 21);
 });
 
 test('recorded units within a day count, older ones do not, and unknown units count as 20', async t => {

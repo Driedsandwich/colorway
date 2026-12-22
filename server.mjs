@@ -1,11 +1,13 @@
 import http from 'node:http';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdir, realpath, readFile, writeFile, appendFile, readdir, lstat, unlink, rm } from 'node:fs/promises';
+import { mkdir, realpath, readFile, writeFile, open, readdir, lstat, unlink, rm } from 'node:fs/promises';
 import { dirname, resolve, relative, isAbsolute, join, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { FEATURES, getFeature, publicFeatures } from './lib/features.mjs';
 import { planColorway, newColorway, colorwayView, colorwayCreated } from './lib/colorway.mjs';
-import { createYouCamClient, MAX_IMAGE_BYTES, YouCamError } from './lib/youcam.mjs';
+import { createYouCamClient, MAX_IMAGE_BYTES, MAX_SAVED_RESULT_BYTES, YouCamError } from './lib/youcam.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const COOKIE = 'youcam_session';
@@ -14,6 +16,7 @@ const SWEEP_INTERVAL_MS = 10 * 60 * 1000;
 const MIB = 1024 * 1024;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_KEY_LIMIT = 10, LOGIN_GLOBAL_LIMIT = 100;
+const LOGIN_FAILURE_DELAY_MS = 1000, MAX_DELAYED_LOGINS = 16;
 const MAX_UPLOADS = 100, MAX_UPLOAD_BYTES = 200 * MIB;
 const MAX_WAITING = 32;
 const MAX_RESULT_STORE_BYTES = 300 * MIB;
@@ -56,10 +59,11 @@ function imageMatches(bytes, type) {
     : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
 }
 
-export async function createApplication(env = process.env, { fetchImpl, pollOptions } = {}) {
+export async function createApplication(env = process.env, { fetchImpl, pollOptions, maxResultStoreBytes = MAX_RESULT_STORE_BYTES } = {}) {
   const mode = env.MODE ?? 'mock';
   if (!['mock', 'live'].includes(mode)) throw new Error('MODE must be mock or live.');
-  if (!env.APP_PASSCODE) throw new Error('APP_PASSCODE is required.');
+  const passcode = env.APP_PASSCODE;
+  if (!passcode) throw new Error('APP_PASSCODE is required.');
   const retentionHours = Number(env.RETENTION_HOURS ?? 24);
   if (!Number.isFinite(retentionHours) || retentionHours <= 0) throw new Error('RETENTION_HOURS must be a positive number.');
   const retentionMs = retentionHours * 60 * 60 * 1000;
@@ -97,17 +101,22 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
   const dataDir = await realpath(requested);
   const photosDir = join(dataDir, 'photos'), resultsDir = join(dataDir, 'results');
   const secret = env.SESSION_SECRET || randomBytes(32).toString('hex');
+  const sessionKey = createHmac('sha256', secret).update('colorway session signing key\0').update(passcode).digest();
   const uploads = new Map(), jobs = new Map(), colorways = new Map(), waiting = [], active = new Set();
-  // Live jobs accepted whose usage record has not been written and that have not finished (job id -> estimated units).
+  const storedResults = new Map();
+  // Estimated units reserved by live jobs until their usage is settled.
   const pendingLive = new Map();
   const unitsOf = feature => feature.estimatedUnits ?? UNKNOWN_UNITS;
   // Uploads being written: counted against the limits before the first await so concurrent uploads cannot overshoot.
   const reserved = { count: 0, bytes: 0 };
   // Failed logins inside the window: per client key and across all clients (a success clears only the key).
   const loginFailures = new Map();
-  let globalFailures = [];
+  const globalFailures = [];
+  let delayedLogins = 0;
   const usagePath = join(dataDir, 'usage.jsonl');
   const usage = [];
+  const unsavedUsage = [];
+  let usageWrites = Promise.resolve(), usageRollbackSize;
   try {
     for (const line of (await readFile(usagePath, 'utf8')).split('\n').filter(Boolean)) {
       const entry = JSON.parse(line);
@@ -119,7 +128,30 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
     }
   } catch (error) { if (error.code !== 'ENOENT') throw new Error('Unable to read usage.jsonl.'); }
 
-  const sign = text => createHmac('sha256', secret).update(text).digest('base64url');
+  function flushUsage() {
+    const write = usageWrites.then(async () => {
+      if (!unsavedUsage.length) return;
+      const count = unsavedUsage.length;
+      const lines = unsavedUsage.map(entry => JSON.stringify(entry)).join('\n') + '\n';
+      const file = await open(usagePath, 'a', 0o600);
+      try {
+        if (usageRollbackSize !== undefined) await file.truncate(usageRollbackSize);
+        else usageRollbackSize = (await file.stat()).size;
+        await file.writeFile(lines);
+        usageRollbackSize = undefined;
+        unsavedUsage.splice(0, count);
+      } catch (error) {
+        if (usageRollbackSize !== undefined) {
+          try { await file.truncate(usageRollbackSize); usageRollbackSize = undefined; } catch { /* Keep the offset for the next write. */ }
+        }
+        throw error;
+      } finally { await file.close(); }
+    });
+    usageWrites = write.catch(() => {});
+    return write;
+  }
+
+  const sign = text => createHmac('sha256', sessionKey).update(text).digest('base64url');
   function loginKey(req) {
     const forwarded = req.headers['x-forwarded-for'];
     if (trustProxy && forwarded !== undefined) {
@@ -128,22 +160,10 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
     }
     return req.socket.remoteAddress ?? 'unknown';
   }
-  function pruneLogins(now) {
-    const limit = now - LOGIN_WINDOW_MS;
-    globalFailures = globalFailures.filter(time => time > limit);
-    for (const [key, times] of loginFailures) {
-      const kept = times.filter(time => time > limit);
-      if (kept.length) loginFailures.set(key, kept); else loginFailures.delete(key);
-    }
-  }
-  // Seconds until the relevant oldest failure leaves the window, or 0 when the client may try.
-  function loginWait(key, now) {
-    pruneLogins(now);
-    const own = loginFailures.get(key) ?? [];
-    const until = [];
-    if (own.length >= LOGIN_KEY_LIMIT) until.push(own[0] + LOGIN_WINDOW_MS);
-    if (globalFailures.length >= LOGIN_GLOBAL_LIMIT) until.push(globalFailures[0] + LOGIN_WINDOW_MS);
-    return until.length ? Math.max(1, Math.ceil((Math.max(...until) - now) / 1000)) : 0;
+  function pruneLoginKey(key, now) {
+    const recent = (loginFailures.get(key) ?? []).filter(time => time > now - LOGIN_WINDOW_MS);
+    if (recent.length) loginFailures.set(key, recent); else loginFailures.delete(key);
+    return recent;
   }
   function authenticated(req) {
     const cookie = req.headers.cookie?.split(';').map(part => part.trim()).find(part => part.startsWith(`${COOKIE}=`));
@@ -163,13 +183,21 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       estimatedUnits: units(successful), unknownEstimatedUnits: units(unknown),
       tasksWithUnknownUnitCost: successful.filter(entry => entry.estimatedUnits === null).length };
   }
-  const resultBytes = () => [...jobs.values()].reduce((total, job) => total + (job.savedBytes ?? 0), 0);
-  const sumBytes = files => (files ?? []).reduce((total, file) => total + (Number.isFinite(file.bytes) ? file.bytes : 0), 0);
+  const savedResultBytes = () => [...storedResults.values()].reduce((total, result) => total + result.bytes, 0);
+  // Room for one more task to save the largest result it may, on top of saved results and running tasks.
+  const resultRoom = () => [...jobs.values()].reduce((total, job) => total + job.reservedResultBytes, savedResultBytes())
+    + MAX_SAVED_RESULT_BYTES <= maxResultStoreBytes;
+  async function resultDirectoryBytes(directory) {
+    const entries = await readdir(directory, { withFileTypes: true });
+    let bytes = 0;
+    for (const entry of entries) if (entry.isFile()) bytes += (await lstat(join(directory, entry.name))).size;
+    return bytes;
+  }
   // Called after the usual 400/422 validation. `features` are the features of the tasks the request would add.
   function checkCapacity(features) {
     const count = features.length;
     if (waiting.length + count > MAX_WAITING) throw busy('The task queue is full. Try again later.');
-    if (resultBytes() >= MAX_RESULT_STORE_BYTES) throw busy('Stored results are full. Try again later.');
+    if (savedResultBytes() + MAX_SAVED_RESULT_BYTES > maxResultStoreBytes) throw busy('Stored results are full. Try again later.');
     if (mode === 'live') {
       const since = Date.now() - DAY_MS;
       const recent = usage.filter(entry => Date.parse(entry.time) > since).length;
@@ -183,6 +211,7 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
   }
   function enqueue(job) {
     job.createdAt = Date.now();
+    job.reservedResultBytes = 0;
     if (mode === 'live') pendingLive.set(job.id, unitsOf(FEATURES[job.feature]));
     jobs.set(job.id, job); waiting.push(job);
   }
@@ -210,38 +239,61 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       providerSucceeded = true;
       finalStatus = 'success';
       job.status = 'saving';
-      const saved = await client.saveResults(taskId, task.results);
-      job.saved = saved;
-      job.savedBytes = sumBytes(saved.files);
+      let directory = join(resultsDir, taskId);
+      await mkdir(resultsDir, { recursive: true, mode: 0o700 });
+      try { await mkdir(directory, { mode: 0o700 }); }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        directory = join(resultsDir, job.id);
+        await mkdir(directory, { mode: 0o700 });
+      }
+      job.resultDirectory = directory;
+      const saved = await client.saveResults(taskId, task.results, { directory });
       job.results = [...saved.files, { name: 'metadata.json', contentType: 'application/json' }].map(file => ({
         ...file, url: `/api/results/${job.id}/${file.name}`,
       }));
     } catch (error) {
       if (error.code === 'TASK_FAILED') finalStatus = 'error';
-      if (error.savedResults?.directory) { job.leftover = error.savedResults.directory; job.savedBytes = sumBytes(error.savedResults.files); }
       errorMessage = error instanceof YouCamError ? error.message : 'Task could not be completed.';
       if (providerSucceeded) errorMessage += ' Provider completed the task, so estimated units still apply.';
     } finally {
+      if (job.resultDirectory) {
+        const bytes = await resultDirectoryBytes(job.resultDirectory).catch(() => job.reservedResultBytes);
+        storedResults.set(job.resultDirectory, { bytes });
+      }
+      job.reservedResultBytes = 0;
       if (mode === 'live' && attempted) {
         const entry = { time: new Date().toISOString(), feature: job.feature,
           estimatedUnits: feature.estimatedUnits, status: finalStatus };
+        usage.push(entry);
+        unsavedUsage.push(entry);
+      }
+      pendingLive.delete(job.id);
+      if (mode === 'live' && attempted) {
         try {
-          await appendFile(usagePath, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-          usage.push(entry);
+          await flushUsage();
         } catch {
           errorMessage = 'Usage log could not be saved. Check DATA_DIR permissions.';
         }
       }
-      // No await between the usage record and this line, so a job is never counted twice.
-      pendingLive.delete(job.id);
     }
-    // Publish a terminal state only after its usage record has been flushed.
+    // Publish a terminal state after the usage write has been attempted.
     job.status = errorMessage ? 'error' : 'success';
     if (errorMessage) job.error = errorMessage;
   }
   function drain() {
     while (active.size < 4 && waiting.length) {
+      const room = resultRoom();
+      if (!room && active.size) break; // The next finished task calls drain again.
       const job = waiting.shift();
+      if (!room) {
+        // Nothing is running that could free space: end before any provider call is made.
+        pendingLive.delete(job.id);
+        job.status = 'error';
+        job.error = 'Stored results are full. Try again later.';
+        continue;
+      }
+      job.reservedResultBytes = MAX_SAVED_RESULT_BYTES;
       const promise = execute(job).finally(() => { active.delete(promise); drain(); });
       active.add(promise);
     }
@@ -257,7 +309,17 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       if (real === resultsDir || !within(resultsDir, real)) return false;
       await rm(real, { recursive: true, force: true });
       return true;
-    } catch { return false; }
+    } catch (error) { return error.code === 'ENOENT'; }
+  }
+  async function removeExpiredResults(now) {
+    let count = 0;
+    for (const [directory, result] of storedResults) {
+      if (!(result.expiresAt < now) || result.removing) continue;
+      result.removing = true;
+      if (await removeResults(directory)) { storedResults.delete(directory); count++; }
+      else result.removing = false;
+    }
+    return count;
   }
   // Removes expired uploads, jobs and ColorWays. Map entries are dropped before any await so
   // request handlers never see a half-removed record. Running jobs and their uploads are kept,
@@ -270,11 +332,12 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
     for (const id of goneColorways) colorways.delete(id);
     counts.colorways = goneColorways.length;
     const held = new Set([...colorways.values()].flatMap(item => item.jobs.map(({ jobId }) => jobId)));
-    const directories = [], goneJobs = [];
+    const goneJobs = [];
     for (const [id, job] of jobs) {
       if (running(job) || held.has(id) || !(job.createdAt < limit)) continue;
       goneJobs.push(id);
-      for (const directory of [job.saved?.directory, job.leftover]) if (directory) directories.push(directory);
+      const result = storedResults.get(job.resultDirectory);
+      if (result) result.expiresAt = job.createdAt + retentionMs;
     }
     for (const id of goneJobs) jobs.delete(id);
     counts.jobs = goneJobs.length;
@@ -287,7 +350,7 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
     }
     counts.uploads = photos.length;
     for (const path of photos) if (await removePhoto(path)) counts.files++;
-    for (const directory of directories) if (await removeResults(directory)) counts.files++;
+    counts.files += await removeExpiredResults(now);
     return counts;
   }
   // Files left by an earlier start have no Map entry, so they are judged by modification time.
@@ -298,14 +361,26 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       const path = join(photosDir, entry.name);
       try { if (entry.isFile() && await old(path)) await removePhoto(path); } catch { /* skip unreadable entries */ }
     }
-    for (const entry of await readdir(resultsDir, { withFileTypes: true }).catch(() => [])) {
-      const path = join(resultsDir, entry.name);
-      try { if (entry.isDirectory() && await old(path)) await removeResults(path); } catch { /* skip unreadable entries */ }
+    const entries = await readdir(resultsDir, { withFileTypes: true }).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const directory = join(resultsDir, entry.name);
+      const expiresAt = (await lstat(directory)).mtimeMs + retentionMs;
+      const bytes = await resultDirectoryBytes(directory).catch(() => maxResultStoreBytes);
+      storedResults.set(directory, { bytes, expiresAt });
     }
+    await removeExpiredResults(now);
   }
   await sweepStartup();
   let sweeping = Promise.resolve();
-  const timer = setInterval(() => { sweeping = sweep().catch(() => {}); }, SWEEP_INTERVAL_MS);
+  const timer = setInterval(() => {
+    const now = Date.now();
+    for (const key of loginFailures.keys()) pruneLoginKey(key, now);
+    sweeping = Promise.allSettled([sweep(now), flushUsage()]);
+  }, SWEEP_INTERVAL_MS);
   timer.unref();
 
   const server = http.createServer(async (req, res) => {
@@ -324,11 +399,30 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       if (req.method === 'POST' && path === '/login') {
         const input = await jsonBody(req);
         const key = loginKey(req), now = Date.now();
-        const wait = loginWait(key, now);
-        if (wait) throw fail(429, 'Too many login attempts. Try again later.', { 'Retry-After': String(wait) });
-        if (typeof input.passcode !== 'string' || !same(input.passcode, env.APP_PASSCODE)) {
+        const own = pruneLoginKey(key, now);
+        if (own.length >= LOGIN_KEY_LIMIT) {
+          const wait = Math.max(1, Math.ceil((own[0] + LOGIN_WINDOW_MS - now) / 1000));
+          throw fail(429, 'Too many login attempts. Try again later.', { 'Retry-After': String(wait) });
+        }
+        if (typeof input.passcode !== 'string' || !same(input.passcode, passcode)) {
+          while (globalFailures.length && globalFailures[0] <= now - LOGIN_WINDOW_MS) globalFailures.shift();
+          const throttled = globalFailures.length === LOGIN_GLOBAL_LIMIT;
+          if (throttled) globalFailures.shift();
           globalFailures.push(now);
-          loginFailures.set(key, [...(loginFailures.get(key) ?? []), now]);
+          own.push(now);
+          loginFailures.set(key, own);
+          if (throttled) {
+            if (delayedLogins >= MAX_DELAYED_LOGINS) {
+              throw fail(429, 'Too many login attempts. Try again later.', { 'Retry-After': '1' });
+            }
+            if (res.destroyed) return;
+            const controller = new AbortController();
+            const cancel = () => controller.abort();
+            res.once('close', cancel);
+            delayedLogins++;
+            try { await delay(LOGIN_FAILURE_DELAY_MS, undefined, { signal: controller.signal }); }
+            finally { delayedLogins--; res.off('close', cancel); }
+          }
           throw fail(401, 'Incorrect passcode.');
         }
         loginFailures.delete(key);
@@ -363,6 +457,7 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
         let feature;
         try { feature = getFeature(input.feature); } catch { throw fail(400, 'Unknown feature.'); }
         if (!uploads.has(input.uploadId)) throw fail(400, 'Upload a photo first.');
+        if (input.options != null && Object.hasOwn(input.options, 'srcFileUrl')) throw fail(400, 'Use an uploaded photo as the source.');
         if (mode === 'live' && !feature.liveSupported) throw fail(422, 'TODO: verify this feature before live use. See /api/features.');
         try { feature.buildRequest('validation-only', input.options ?? {}); } catch { throw fail(400, 'Invalid feature options. See the feature documentation.'); }
         checkCapacity([feature]);
@@ -394,10 +489,15 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
         const job = jobs.get(result[1]);
         const file = job?.results?.find(item => item.name === result[2]);
         if (!file) throw fail(404, 'Result not found.');
-        const bytes = await readFile(join(job.saved.directory, file.name));
-        res.writeHead(200, { 'Content-Type': file.contentType,
-          ...(file.contentType.startsWith('image/') ? {} : { 'Content-Disposition': `attachment; filename="${file.name}"` }) });
-        res.end(bytes); return;
+        const handle = await open(join(job.resultDirectory, file.name), 'r');
+        try {
+          const { size } = await handle.stat();
+          if (res.destroyed) return;
+          res.writeHead(200, { 'Content-Type': file.contentType, 'Content-Length': size,
+            ...(file.contentType.startsWith('image/') ? {} : { 'Content-Disposition': `attachment; filename="${file.name}"` }) });
+          await pipeline(handle.createReadStream(), res);
+        } finally { await handle.close(); }
+        return;
       }
       const staticFiles = { '/': 'index.html', '/app': 'app.html', '/styles.css': 'styles.css', '/app.js': 'app.js',
         '/colorway': 'colorway.html', '/colorway.js': 'colorway.js', '/colorway.css': 'colorway.css', '/color.mjs': 'color.mjs' };
@@ -411,6 +511,7 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
       }
       throw fail(404, 'Not found.');
     } catch (error) {
+      if (res.destroyed) return;
       if (!res.headersSent) send(error.status ?? 500, { error: error.status ? error.message : 'Server request failed.' }, error.headers);
       else res.end();
     }
@@ -419,6 +520,7 @@ export async function createApplication(env = process.env, { fetchImpl, pollOpti
     clearInterval(timer);
     await sweeping;
     while (active.size || waiting.length) await Promise.allSettled([...active]);
+    await flushUsage().catch(() => {});
     server.closeIdleConnections();
     await new Promise((done, reject) => server.close(error => error ? reject(error) : done()));
   } };

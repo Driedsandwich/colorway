@@ -4,10 +4,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { Readable, Writable } from 'node:stream';
-import { cp, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, open, readFile, readdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createHmac } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -43,7 +42,7 @@ async function dispatch(server, value, options = {}) {
   return new Response(Buffer.concat(res.chunks), { status: res.statusCode, headers: Object.fromEntries(res.headers) });
 }
 
-function provider(mode = 'success') {
+function provider(mode = 'success', resultBytes = PNG) {
   const base = 'http://127.0.0.1:12345', calls = [], tasks = new Map();
   let pending = 0, maximumPending = 0, fileCount = 0;
   const state = { release: false };
@@ -81,7 +80,7 @@ function provider(mode = 'success') {
         ? { task_status: 'error', error: `Authorization: Bearer ${KEY}` }
         : { task_status: 'success', results } });
     } else if (req.method === 'GET' && ['/first', '/second'].includes(path)) {
-      res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(PNG);
+      res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(resultBytes);
     } else if (path === '/secret') {
       res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.end(`Authorization: Bearer ${KEY}`);
     } else json(500, { Authorization: `Bearer ${KEY}` });
@@ -110,8 +109,8 @@ async function fixture(t, { mode = 'mock', fake, pollOptions = {} } = {}) {
   const env = { MODE: mode, APP_PASSCODE: 'passcode', SESSION_SECRET: SECRET, DATA_DIR: dataDir,
     YOUCAM_API_KEY: KEY, YOUCAM_BASE_URL: fake?.base ?? 'http://127.0.0.1:12345' };
   let outbound = 0;
-  async function start() {
-    const app = await createApplication(env, { fetchImpl: async (url, options) => {
+  async function start(overrides = {}) {
+    const app = await createApplication({ ...env, ...overrides }, { fetchImpl: async (url, options) => {
       outbound++;
       if (!fake) throw new Error('Mock mode must not perform outbound requests');
       return fake.fetch(url, options);
@@ -185,10 +184,65 @@ test('in-process transport: gate rejects missing, tampered and expired sessions'
   const cookie = await login(app);
   assert.equal((await app.request('/api/features', { cookie })).status, 200);
   assert.equal((await app.request('/api/usage', { cookie: `${cookie}invalid` })).status, 401);
-  const payload = Buffer.from(JSON.stringify({ exp: Date.now() - 10 })).toString('base64url');
-  const sig = createHmac('sha256', SECRET).update(payload).digest('base64url');
-  assert.equal((await app.request('/api/usage', { cookie: `youcam_session=${payload}.${sig}` })).status, 401);
+  const later = Date.now() + 25 * 3600_000;
+  const clock = t.mock.method(Date, 'now', () => later);
+  try { assert.equal((await app.request('/api/usage', { cookie })).status, 401); }
+  finally { clock.mock.restore(); }
   assert.equal((await app.request('/api/uploads', { cookie, method: 'POST', headers: { 'Content-Type': 'image/png' }, body: 'invalid' })).status, 400);
+});
+
+test('issued sessions follow the configured passcode across restarts', async t => {
+  const f = await fixture(t);
+  const cookie = await login(f.app);
+  const payload = cookie.slice(cookie.indexOf('=') + 1).split('.')[0];
+  assert.deepEqual(Object.keys(JSON.parse(Buffer.from(payload, 'base64url'))).sort(), ['exp', 'nonce']);
+  await f.app.close().catch(error => { if (error.code !== 'ERR_SERVER_NOT_RUNNING') throw error; });
+  const sameSettings = await f.start();
+  assert.equal((await sameSettings.request('/api/features', { cookie })).status, 200);
+  await sameSettings.close().catch(error => { if (error.code !== 'ERR_SERVER_NOT_RUNNING') throw error; });
+  const rotated = await f.start({ APP_PASSCODE: 'new-fixture-passcode' });
+  assert.equal((await rotated.request('/api/features', { cookie })).status, 401);
+  assert.equal((await rotated.request('/login', { method: 'POST', json: { passcode: 'passcode' } })).status, 401);
+  const fresh = await rotated.request('/login', { method: 'POST', json: { passcode: 'new-fixture-passcode' } });
+  assert.equal(fresh.status, 200);
+  assert.equal((await rotated.request('/api/features', { cookie: fresh.headers.get('set-cookie').split(';')[0] })).status, 200);
+});
+
+test('result downloads give the file length and release the stream when the client leaves', async t => {
+  const bytes = Buffer.concat([PNG, Buffer.alloc(256 * 1024)]);
+  const { app, dataDir } = await fixture(t, { mode: 'live', fake: provider('success', bytes) });
+  const cookie = await login(app);
+  const job = await completed(app, cookie, await submit(app, cookie, await upload(app, cookie)));
+  assert.equal(job.status, 'success');
+  const image = await app.request(job.results[0].url, { cookie });
+  assert.equal(image.status, 200);
+  assert.deepEqual(image.bytes, bytes);
+  const metadata = await app.request(job.results.at(-1).url, { cookie });
+  assert.equal(metadata.status, 200);
+  assert.equal(metadata.headers.get('content-disposition'), 'attachment; filename="metadata.json"');
+
+  const file = await open(join(dataDir, 'results', 'task-1', job.results[0].name));
+  const prototype = Object.getPrototypeOf(file);
+  await file.close();
+  const streamMethod = prototype.createReadStream;
+  let stream;
+  t.mock.method(prototype, 'createReadStream', function (...args) {
+    stream = streamMethod.apply(this, args);
+    return stream;
+  });
+  const req = Object.assign(Readable.from([]), { method: 'GET', url: job.results[0].url, headers: { cookie } });
+  const res = new MemoryResponse();
+  let firstChunkBytes = 0;
+  res._write = function (chunk, encoding, done) {
+    firstChunkBytes = chunk.length;
+    done();
+    this.destroy();
+  };
+  await app.server.listeners('request')[0](req, res);
+  assert.ok(firstChunkBytes > 0 && firstChunkBytes < bytes.length);
+  assert.equal(Number(image.headers.get('content-length')), bytes.length);
+  assert.equal(Number(metadata.headers.get('content-length')), metadata.bytes.length);
+  assert.equal(stream?.closed, true);
 });
 
 test('in-process transport: full live upload, task, poll, two downloads and usage reload', async t => {
@@ -289,7 +343,8 @@ test('in-process transport: a failed result download does not strand another exp
 });
 
 test('in-process transport: queue runs at most four tasks and accepts all seven', async t => {
-  const fake = provider('hold'), f = await fixture(t, { mode: 'live', fake, pollOptions: { timeoutMs: 1500 } });
+  const fake = provider('hold'), f = await fixture(t, { mode: 'live', fake,
+    pollOptions: { timeoutMs: 1500 } });
   const app = f.app, cookie = await login(app), uploadId = await upload(app, cookie);
   const ids = await Promise.all(Array.from({ length: 7 }, () => submit(app, cookie, uploadId)));
   await waitFor(() => fake.tasks.size === 4, 'Expected four active in-process provider tasks');

@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { Readable, Writable } from 'node:stream';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -49,10 +49,12 @@ async function dispatch(server, value, options = {}) {
 function provider() {
   const base = 'http://127.0.0.1:12345';
   const tasks = new Map();
+  const taskRequests = [];
   let files = 0;
   const state = { hold: false, release: false, uploadUrl: null, results: null };
   const server = http.createServer(async (req, res) => {
-    for await (const chunk of req) void chunk;
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
     const path = new URL(req.url, base).pathname;
     const json = (status, value) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
     if (req.method === 'POST' && /^\/s2s\/v2\.0\/.*file$/.test(path)) {
@@ -60,6 +62,7 @@ function provider() {
     } else if (req.method === 'PUT') {
       res.writeHead(200); res.end();
     } else if (req.method === 'POST' && path.startsWith('/s2s/v2.0/task/')) {
+      taskRequests.push(JSON.parse(Buffer.concat(chunks).toString()));
       const id = `task-${tasks.size + 1}`;
       tasks.set(id, { polls: 0 });
       json(200, { status: 200, data: { task_id: id } });
@@ -75,10 +78,10 @@ function provider() {
       res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(PNG);
     } else json(500, { error: 'unexpected route' });
   });
-  return { base, tasks, state, fetch: (url, options) => dispatch(server, url, options) };
+  return { base, tasks, taskRequests, state, fetch: (url, options) => dispatch(server, url, options) };
 }
 
-async function fixture(t, { env = {}, mode = 'live', usage, pollOptions = {} } = {}) {
+async function fixture(t, { env = {}, mode = 'live', usage, pollOptions = {}, maxResultStoreBytes, retainedBytes } = {}) {
   const parent = join(ROOT, '.test-work');
   await mkdir(parent, { recursive: true });
   const workspace = await mkdtemp(join(parent, 'limits-'));
@@ -86,6 +89,13 @@ async function fixture(t, { env = {}, mode = 'live', usage, pollOptions = {} } =
   await mkdir(appDir);
   await Promise.all(['server.mjs', 'lib', 'public'].map(name => cp(join(ROOT, name), join(appDir, name), { recursive: true })));
   if (usage) { await mkdir(dataDir, { recursive: true }); await writeFile(join(dataDir, 'usage.jsonl'), usage); }
+  if (retainedBytes) {
+    const directory = join(dataDir, 'results', 'retained');
+    await mkdir(directory, { recursive: true });
+    const file = join(directory, 'result-1.bin');
+    await writeFile(file, '');
+    await truncate(file, retainedBytes);
+  }
   const { createApplication } = await import(pathToFileURL(join(appDir, 'server.mjs')).href);
   const fake = provider();
   const fetched = [];
@@ -99,7 +109,8 @@ async function fixture(t, { env = {}, mode = 'live', usage, pollOptions = {} } =
   };
   const fullEnv = { MODE: mode, APP_PASSCODE: PASSCODE, SESSION_SECRET: SECRET, DATA_DIR: dataDir,
     YOUCAM_API_KEY: KEY, YOUCAM_BASE_URL: fake.base, ...env };
-  const start = () => createApplication(fullEnv, { fetchImpl, pollOptions: { initialDelayMs: 5, maxDelayMs: 10, timeoutMs: 20_000, ...pollOptions } });
+  const start = () => createApplication(fullEnv, { fetchImpl, maxResultStoreBytes,
+    pollOptions: { initialDelayMs: 5, maxDelayMs: 10, timeoutMs: 20_000, ...pollOptions } });
   const app = await start();
   t.after(async () => {
     fake.state.release = true;
@@ -187,14 +198,32 @@ test('without TRUST_PROXY the forwarded header is ignored', async t => {
   assert.deepEqual(statuses, [...Array(10).fill(401), 429]);
 });
 
-test('one hundred failures across many clients pause all logins', async t => {
+test('correct passcodes from other clients still work during login throttling', async t => {
   const f = await fixture(t);
   for (let client = 0; client < 20; client++) {
     for (let i = 0; i < 5; i++) assert.equal((await attempt(f, 'wrong', { remote: `198.51.100.${client + 10}` })).status, 401);
   }
-  const blocked = await attempt(f, PASSCODE, { remote: '198.51.100.200' });
-  assert.equal(blocked.status, 429);
-  retryAfter(blocked);
+  await login(f, { remote: '198.51.100.200' });
+});
+
+test('login throttling delays failures with a bounded number of waiting responses', async t => {
+  const f = await fixture(t);
+  for (let client = 10; client < 30; client++) {
+    for (let i = 0; i < 5; i++) assert.equal((await attempt(f, 'wrong', { remote: `198.51.100.${client}` })).status, 401);
+  }
+  const replies = [];
+  const attempts = Array.from({ length: 17 }, (_, i) =>
+    attempt(f, 'wrong', { remote: `192.0.2.${i + 1}` }).then(reply => { replies.push(reply); return reply; }));
+  try {
+    const overflow = await Promise.race(attempts);
+    assert.equal(overflow.status, 429);
+    retryAfter(overflow);
+    assert.deepEqual(replies.map(reply => reply.status), [429]);
+    await login(f, { remote: '192.0.2.100' });
+    assert.deepEqual(replies.map(reply => reply.status), [429]);
+    const settled = await Promise.all(attempts);
+    assert.equal(settled.filter(reply => reply.status === 401).length, 16);
+  } finally { await Promise.allSettled(attempts); }
 });
 
 test('a successful login clears that client\'s failures', async t => {
@@ -205,6 +234,27 @@ test('a successful login clears that client\'s failures', async t => {
 });
 
 // --- Provider URLs -----------------------------------------------------------------------------
+
+test('task input selects the uploaded photo by ID', async t => {
+  const f = await fixture(t);
+  const cookie = await login(f), id = await uploadId(f, cookie);
+  for (const [feature, options] of [
+    ['hairstyle-preset', { templateId: 'sample-template' }],
+    ['beard', { templateId: 'sample-template' }],
+    ['clothes-v2', { templateId: 'sample-template' }],
+    ['makeup', {}],
+  ]) {
+    const rejected = await f.request('/api/tasks', { method: 'POST', cookie,
+      json: { feature, uploadId: id, options: { ...options, srcFileUrl: 'https://example.invalid/photo.png' } } });
+    assert.equal(rejected.status, 400);
+    const accepted = await f.request('/api/tasks', { method: 'POST', cookie, json: { feature, uploadId: id, options } });
+    assert.equal(accepted.status, 202);
+    assert.equal((await finished(f, cookie, accepted.value.id)).status, 'success');
+    assert.deepEqual(f.fake.taskRequests.at(-1).src_file_id, `file-${f.fake.taskRequests.length}`);
+    assert.equal(Object.hasOwn(f.fake.taskRequests.at(-1), 'src_file_url'), false);
+  }
+  assert.equal(f.fake.taskRequests.length, 4);
+});
 
 test('signed URLs on the provider\'s documented hosts still work', async t => {
   const f = await fixture(t);
@@ -379,6 +429,87 @@ test('a ColorWay that does not fit in the queue creates nothing', async t => {
   assert.equal((await submit(f, cookie, id)).status, 202, 'one more single task still fits (31 + 1 = 32)');
   assert.equal((await submit(f, cookie, id)).status, 429);
   f.fake.state.release = true;
+});
+
+test('tasks start only while their largest result still fits the result capacity', async t => {
+  const f = await fixture(t, { maxResultStoreBytes: 150 * MIB });
+  f.fake.state.hold = true;
+  const cookie = await login(f), id = await uploadId(f, cookie);
+  const accepted = await Promise.all(Array.from({ length: 6 }, () => submit(f, cookie, id)));
+  assert.deepEqual(accepted.map(reply => reply.status), Array(6).fill(202));
+  await waitFor(() => f.fake.tasks.size === 2, 'two running tasks');
+  const jobs = await Promise.all(accepted.map(reply => f.request(`/api/tasks/${reply.value.id}`, { cookie })));
+  assert.equal(jobs.filter(reply => reply.value.status === 'queued').length, 4);
+  assert.equal(f.fake.tasks.size, 2);
+  f.fake.state.release = true;
+  for (const reply of accepted) assert.equal((await finished(f, cookie, reply.value.id)).status, 'success');
+});
+
+test('a waiting task without room for its result ends before the provider is called', async t => {
+  const f = await fixture(t, { maxResultStoreBytes: 100 * MIB });
+  f.fake.state.hold = true;
+  f.fake.state.results = () => ({ images: [1, 2, 3].map(i => `${f.fake.base}/big/${i}.png`) });
+  const cookie = await login(f), id = await uploadId(f, cookie);
+  const first = await submit(f, cookie, id), second = await submit(f, cookie, id);
+  assert.deepEqual([first.status, second.status], [202, 202]);
+  await waitFor(() => f.fake.tasks.size === 1, 'one running task');
+  f.fake.state.release = true;
+  await finished(f, cookie, first.value.id);
+  const ended = await finished(f, cookie, second.value.id);
+  assert.equal(ended.status, 'error');
+  assert.match(ended.error, /stored results/i);
+  assert.equal(f.fake.tasks.size, 1);
+  assert.equal((await f.request('/api/usage', { cookie })).value.liveTasks, 1);
+});
+
+test('default result capacity accepts all four surfaces of a live ColorWay', async t => {
+  const f = await fixture(t);
+  f.fake.state.hold = true;
+  const cookie = await login(f), id = await uploadId(f, cookie), garmentUploadId = await uploadId(f, cookie);
+  const accepted = await f.request('/api/colorways', { method: 'POST', cookie, json: {
+    color: '#C8102E', surfaces: { nail: { uploadId: id }, lip: { uploadId: id },
+      hair: { uploadId: id }, outfit: { uploadId: id, garmentUploadId } },
+  } });
+  assert.equal(accepted.status, 202);
+  assert.equal(Object.keys(accepted.value.surfaces).length, 4);
+  await waitFor(() => f.fake.tasks.size === 4, 'four running tasks');
+  f.fake.state.release = true;
+  const board = await waitFor(async () => {
+    const { value } = await f.request(`/api/colorways/${accepted.value.id}`, { cookie });
+    return value.status !== 'running' && value;
+  }, 'ColorWay finished');
+  assert.equal(board.status, 'success');
+  for (const surface of Object.values(board.surfaces)) {
+    assert.equal(surface.results.length, 1);
+    const download = await f.request(surface.results[0].url, { cookie });
+    assert.equal(download.status, 200);
+    assert.equal(download.headers.get('content-type'), 'image/png');
+  }
+  assert.equal((await submit(f, cookie, id)).status, 202);
+});
+
+test('stored result capacity releases a completed reservation down to its saved size', async t => {
+  const f = await fixture(t, { maxResultStoreBytes: 100 * MIB, env: { RETENTION_HOURS: '1' } });
+  f.fake.state.results = () => ({ images: [1, 2, 3].map(i => `${f.fake.base}/big/${i}.png`) });
+  const cookie = await login(f), id = await uploadId(f, cookie);
+  const accepted = await submit(f, cookie, id);
+  assert.equal(accepted.status, 202);
+  assert.equal((await finished(f, cookie, accepted.value.id)).status, 'error');
+  const refused = await submit(f, cookie, id);
+  assert.equal(refused.status, 429);
+  assert.match(refused.value.error, /stored results/i);
+  await f.app.sweep(Date.now() + 2 * 3600_000);
+  assert.equal((await submit(f, cookie, await uploadId(f, cookie))).status, 202);
+});
+
+test('stored result capacity includes retained files from a previous start', async t => {
+  const f = await fixture(t, { retainedBytes: 240 * MIB, env: { RETENTION_HOURS: '1' } });
+  const cookie = await login(f);
+  const refused = await submit(f, cookie, await uploadId(f, cookie));
+  assert.equal(refused.status, 429);
+  assert.match(refused.value.error, /stored results/i);
+  await f.app.sweep(Date.now() + 2 * 3600_000);
+  assert.equal((await submit(f, cookie, await uploadId(f, cookie))).status, 202);
 });
 
 test('the live daily cap counts tasks that have not finished yet', async t => {

@@ -89,7 +89,7 @@ checks continue to work. See "Running on Cloud Run".
 | `APP_PASSCODE` | Required shared passcode; keep it private. |
 | `DATA_DIR` | Required absolute path outside the app for photos, results and usage. |
 | `YOUCAM_API_KEY` | Required only in live mode; used exclusively on the server. |
-| `SESSION_SECRET` | Optional HMAC signing secret. Without it, a random secret is generated each start. |
+| `SESSION_SECRET` | Optional secret used with `APP_PASSCODE` to sign sessions. Without it, a random secret is generated each start. |
 | `PORT` | Port number, default `8787`. |
 | `HOST` | Address to listen on, default `127.0.0.1`. Use `0.0.0.0` inside a container. |
 | `RETENTION_HOURS` | Hours to keep photos and results, default `24`. Must be a positive number; otherwise the server refuses to start. |
@@ -105,11 +105,12 @@ environment, never in source files, URLs, shell history, or browser JavaScript.
 
 ## Limits
 
-- **Login:** at most 10 wrong passcodes per client and 100 across all clients in any
-  15 minutes. After that, logins (even with the right passcode) get `429` with a
-  `Retry-After` header until the oldest failure ages out. A successful login clears that
-  client's count. Many wrong passcodes from many clients (100 in 15 minutes) pause all
-  logins for up to 15 minutes.
+- **Login:** after 10 wrong passcodes in 15 minutes, that client's login attempts
+  get `429` with `Retry-After` until the oldest failure ages out. A successful login
+  clears that client's count. After 100 failures across clients in 15 minutes,
+  incorrect passcodes get a one-second delay. At most 16 responses wait at once.
+  Further failures get `429` with `Retry-After`. Clients within their own limit can
+  still sign in with the correct passcode.
 - **Provider addresses:** upload and result addresses supplied by the provider are used
   only if they are on the API's own address or an `https` address on an allowed host
   (see `YOUCAM_ASSET_HOSTS`), with no embedded credentials, no custom port, and no IP
@@ -118,19 +119,23 @@ environment, never in source files, URLs, shell history, or browser JavaScript.
   `YOUCAM_ASSET_HOSTS` to the host your results come from.
 - **Results per task:** at most 8 downloads, 50 MiB per file and 60 MiB in total, 30
   seconds per download and 120 seconds for the whole task, and result lists nested no
-  deeper than 32 levels. Anything beyond that is skipped and recorded in `metadata.json`.
+  deeper than 32 levels. Skipped results are recorded in `metadata.json`, which has
+  a separate 10 MiB limit.
 - **Capacity:** at most 100 stored photos and 200 MiB of stored photos at once; at most
   4 running and 32 waiting tasks (a ColorWay that does not fit is refused as a whole);
-  no new tasks while saved results total 300 MiB or more; `LIVE_TASK_LIMIT` live tasks
-  per 24 hours; and `LIVE_UNIT_LIMIT` estimated units per 24 hours (a task of unknown
+  at most 300 MiB in saved results, including metadata. A task starts only when the largest
+  result it may save (70 MiB) still fits, so fewer tasks run at once as results
+  build up, and new tasks are refused when one more would not fit; `LIVE_TASK_LIMIT` live tasks per 24 hours; and `LIVE_UNIT_LIMIT`
+  estimated units per 24 hours (a task of unknown
   cost counts as 20). A refused request gets `429` with `Retry-After: 60`.
 - **Spending:** the worst live spend per server process is `LIVE_UNIT_LIMIT` estimated
-  units per 24 hours. The daily limits are rebuilt from `usage.jsonl` only when
-  `DATA_DIR` survives restarts. The Dockerfile's `/tmp` does not, so a restart or
+  units per 24 hours. Usage counts in memory during write interruptions, and later
+  writes retry any records awaiting storage. The daily limits are rebuilt from
+  `usage.jsonl` only when `DATA_DIR` survives restarts. The Dockerfile's `/tmp` does not, so a restart or
   scale-to-zero resets them. Set a spending limit at the provider as well.
-- **Scope:** counters are kept in the server's memory, so a restart resets the login and
-  capacity counters (the daily live limits are rebuilt from `usage.jsonl` only if `DATA_DIR` survives), and several
-  instances each count on their own. Host names are not resolved before downloading, so
+- **Scope:** a restart resets login, photo and queue counters. Saved results still on disk
+  count toward the result capacity, and several instances each count on their own.
+  Host names are not resolved before downloading, so
   an allowed host that points at a private address is not detected.
 
 ## Running on Cloud Run
@@ -150,8 +155,8 @@ stops, which fits the retention cleanup.
   instance is replaced.
 - Behind Google's external Application Load Balancer, set `TRUST_PROXY_HOPS=2`; see the
   environment variable table.
-- `/tmp` is in memory there. The stored-photo and saved-result caps add up to 500 MiB, and
-  tasks still saving can add more, so give the instance memory well above that.
+- `/tmp` is in memory there. The stored-photo and result caps add up to 500 MiB, and
+  the server also needs memory to process uploads and results.
 
 ## Test
 
@@ -193,8 +198,8 @@ These supplemental checks do not establish that socket integration works.
   but an already-existing storage directory retains its existing permissions.
 - Job and upload lookup tables are in memory. Restarting preserves stored files
   (until the cleanup removes them) and usage totals, but resets the browser's
-  job/download lookup. Without `SESSION_SECRET`, restarting also invalidates login
-  cookies.
+  job/download lookup. Restarting after changing `APP_PASSCODE` or `SESSION_SECRET`
+  invalidates login cookies. Without `SESSION_SECRET`, every restart invalidates them.
 - API keys are never sent to the browser or written to logs, responses or files.
   Upstream error bodies are discarded. The optional debug redactor masks
   `Authorization` and the configured secret. Result content containing the API key
