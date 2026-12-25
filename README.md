@@ -63,8 +63,8 @@ APP_PASSCODE='choose-a-private-passcode' DATA_DIR="$HOME/youcam-data" node serve
 Open `http://127.0.0.1:8787`, sign in with the passcode, and open `/colorway`. Pick a
 color, then add photos for the surfaces you want (see `samples/` for photos to try).
 In mock mode the server makes no YouCam calls: it simulates running and success and
-returns the uploaded photo unchanged as a placeholder result, so no score is shown and the
-images are not YouCam results. Use it to explore the interface.
+returns the uploaded photo unchanged as a placeholder result, so any score shown describes your
+original photo, not a try-on, and the images are not YouCam results. Use it to explore the interface.
 
 In **live mode**, photos are sent to the YouCam API and tasks consume API units. Set
 `MODE=live`, `APP_PASSCODE`, `DATA_DIR` and `YOUCAM_API_KEY` in the server's environment
