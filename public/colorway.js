@@ -523,7 +523,7 @@ function renderCard(name) {
     ui.fill.style.setProperty('--score', '0');
     ui.fill.dataset.level = 'low';
     ui.deLine.textContent = !rec.hasResult ? 'ΔE —'
-      : state.mode === 'mock' ? 'Demo mode returns your photo unchanged, so there is no painted area to measure.'
+      : state.mode === 'mock' ? 'Could not find a clearly colored area in your photo to measure. Demo mode returns the photo unchanged.'
       : 'Could not find a clearly colored area to measure. Try a sharper, better-lit photo.';
   }
   ui.history.textContent = rec.history.length
