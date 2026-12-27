@@ -33,7 +33,7 @@ const state = {
   photos: { face: null, hand: null, body: null, garment: null },
   busy: false,
 };
-let board = null; // { color, surfaces: {name: record}, cards: {name: refs} }
+let board = null; // { color, garment, surfaces: {name: record}, cards: {name: refs} }
 let sessionUnits = 0; // estimated API units for this page load; a new board does not reset it
 let garmentCache = null; // { hex, version, blob, uploadId }
 let versionCounter = 0;
@@ -41,6 +41,7 @@ let garmentToken = 0;
 let garmentTimer = 0;
 let lastAnnounced = '';
 const blobUrls = new Set();
+const pendingPhotos = new Map();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -285,18 +286,24 @@ async function loadDownscaled(file, maxSide) {
 
 async function onPhoto(key, file) {
   const note = $(`#note-${key}`);
+  const selection = Symbol(key);
+  const previous = state.photos[key];
+  const kept = previous ? ' The previous photo is still selected.' : '';
+  pendingPhotos.set(key, selection);
   note.classList.remove('error');
-  if (!['image/jpeg', 'image/png'].includes(file.type) || file.size === 0 || file.size > 30 * 1024 * 1024) {
-    note.textContent = 'Use a nonempty JPEG or PNG photo.';
-    note.classList.add('error');
-    say('Choose a JPEG or PNG photo (up to 30 MB before resizing).', true);
-    return;
-  }
-  note.textContent = 'Resizing…';
   try {
+    if (!['image/jpeg', 'image/png'].includes(file.type) || file.size === 0 || file.size > 30 * 1024 * 1024) {
+      note.textContent = `Use a nonempty JPEG or PNG photo.${kept}`;
+      note.classList.add('error');
+      say(`Choose a JPEG or PNG photo (up to 30 MB before resizing).${kept}`, true);
+      return;
+    }
+    note.textContent = 'Resizing…';
+    refreshPlan();
     const canvas = await loadDownscaled(file, key === 'garment' ? GARMENT_MAX_SIDE : UPLOAD_MAX_SIDE);
+    if (pendingPhotos.get(key) !== selection) return;
     const blob = await canvasToBlob(canvas, 'image/jpeg', 0.92);
-    const previous = state.photos[key];
+    if (pendingPhotos.get(key) !== selection) return;
     if (previous) dropUrl(previous.url);
     const url = trackUrl(URL.createObjectURL(blob));
     state.photos[key] = { blob, url, canvas: key === 'garment' ? canvas : null, version: ++versionCounter, uploadId: null };
@@ -307,11 +314,16 @@ async function onPhoto(key, file) {
     note.textContent = `${canvas.width}×${canvas.height} px · ${Math.max(1, Math.round(blob.size / 1024))} KB JPEG`;
     say(`${PHOTO_LABEL[key][0].toUpperCase()}${PHOTO_LABEL[key].slice(1)} ready.`);
     if (key === 'garment') scheduleGarmentPreview(0);
-    refreshPlan();
   } catch (error) {
-    note.textContent = error.message;
+    if (pendingPhotos.get(key) !== selection) return;
+    note.textContent = `${error.message}${kept}`;
     note.classList.add('error');
-    say(`Could not prepare the ${PHOTO_LABEL[key]}: ${error.message}`, true);
+    say(`Could not prepare the ${PHOTO_LABEL[key]}: ${error.message}${kept}`, true);
+  } finally {
+    if (pendingPhotos.get(key) === selection) {
+      pendingPhotos.delete(key);
+      refreshPlan();
+    }
   }
 }
 
@@ -331,19 +343,27 @@ const included = (name) => $(`#inc-${name}`).checked;
 function currentPlan() {
   const ready = [];
   const waiting = [];
+  let preparing = false;
   for (const name of SURFACES) {
     if (!included(name)) continue;
+    const pending = PHOTO_FOR[name].filter((key) => pendingPhotos.has(key));
+    if (pending.length > 0) {
+      preparing = true;
+      waiting.push(`${LABELS[name]} (preparing ${pending.map((k) => PHOTO_LABEL[k]).join(' and ')})`);
+      continue;
+    }
     const missing = PHOTO_FOR[name].filter((key) => !state.photos[key]);
     if (missing.length === 0) ready.push(name);
     else waiting.push(`${LABELS[name]} (needs ${missing.map((k) => PHOTO_LABEL[k]).join(' and ')})`);
   }
-  return { ready, waiting };
+  return { ready, waiting, preparing };
 }
 
 function refreshPlan() {
-  const { ready, waiting } = currentPlan();
+  const { ready, waiting, preparing } = currentPlan();
   const parts = [];
-  parts.push(ready.length ? `Ready: ${ready.map((n) => LABELS[n]).join(', ')} in ${state.color}.` : 'No surface is ready yet. Add a photo and keep its checkbox on.');
+  if (ready.length) parts.push(`Ready: ${ready.map((n) => LABELS[n]).join(', ')} in ${state.color}.`);
+  else if (!preparing) parts.push('No surface is ready yet. Add a photo and keep its checkbox on.');
   if (waiting.length) parts.push(`Waiting on: ${waiting.join('; ')}.`);
   $('#plan-summary').textContent = parts.join(' ');
   updateControls();
@@ -351,8 +371,8 @@ function refreshPlan() {
 }
 
 function updateControls() {
-  const { ready } = currentPlan();
-  $('#generate-button').disabled = state.busy || ready.length === 0;
+  const { ready, preparing } = currentPlan();
+  $('#generate-button').disabled = state.busy || preparing || ready.length === 0;
   $('#generate-button').textContent = state.busy ? 'Working…' : 'Generate my ColorWay';
   updateMatchControls();
 }
@@ -379,8 +399,7 @@ function recolorGarment(photo, hex, maxSide = Infinity) {
   return canvas;
 }
 
-async function recolorToBlob(hex) {
-  const photo = state.photos.garment;
+async function recolorToBlob(hex, photo) {
   if (!photo?.canvas) throw new Error('Add a garment photo first.');
   const canvas = recolorGarment(photo, hex);
   return canvasToBlob(canvas, 'image/jpeg', 0.92);
@@ -428,21 +447,19 @@ async function updateGarmentPreview() {
   updateStepDone();
 }
 
-async function ensureGarmentUpload(hex) {
-  const photo = state.photos.garment;
+async function ensureGarmentUpload(hex, photo) {
   if (!photo) throw new Error('Add a garment photo first.');
   let entry = garmentCache;
   if (!entry || entry.hex !== hex || entry.version !== photo.version) {
     entry = { hex, version: photo.version, blob: null, uploadId: null };
-    garmentCache = entry;
+    if (photo === state.photos.garment) garmentCache = entry;
   }
-  entry.blob ??= await recolorToBlob(hex);
+  entry.blob ??= await recolorToBlob(hex, photo);
   entry.uploadId ??= await uploadBlob(entry.blob);
   return entry.uploadId;
 }
 
-async function ensurePhotoUpload(key) {
-  const photo = state.photos[key];
+async function ensurePhotoUpload(photo) {
   if (!photo.uploadId) photo.uploadId = await uploadBlob(photo.blob);
   return photo.uploadId;
 }
@@ -693,12 +710,14 @@ async function runColorway(payload) {
 
 async function generate() {
   if (state.busy) return;
-  const { ready } = currentPlan();
+  const { ready, preparing } = currentPlan();
+  if (preparing) return;
   if (!ready.length) { say('Add a photo for at least one selected surface first.', true); return; }
   state.busy = true;
   updateControls();
   lastAnnounced = '';
-  board = { color: state.color, surfaces: {}, cards: {} };
+  const photos = { ...state.photos };
+  board = { color: state.color, garment: ready.includes('outfit') ? photos.garment : null, surfaces: {}, cards: {} };
   for (const name of ready) board.surfaces[name] = newRecord(name);
   buildBoard(ready);
   renderProgress(ready);
@@ -711,11 +730,11 @@ async function generate() {
       setSurfaceStatus(name, 'uploading');
       try {
         if (name === 'outfit') {
-          rec.uploadId = await ensurePhotoUpload('body');
-          rec.pending.garmentUploadId = await ensureGarmentUpload(board.color);
+          rec.uploadId = await ensurePhotoUpload(photos.body);
+          rec.pending.garmentUploadId = await ensureGarmentUpload(board.color, board.garment);
           payload.outfit = { uploadId: rec.uploadId, garmentUploadId: rec.pending.garmentUploadId };
         } else {
-          rec.uploadId = await ensurePhotoUpload(PHOTO_FOR[name][0]);
+          rec.uploadId = await ensurePhotoUpload(photos[PHOTO_FOR[name][0]]);
           payload[name] = { uploadId: rec.uploadId };
         }
         setSurfaceStatus(name, 'queued');
@@ -747,19 +766,26 @@ async function generate() {
 }
 
 // ---------------------------------------------------------------- Match better
-function matchCandidates() {
-  if (!board) return [];
-  const names = new Set(matchSummary(Object.values(board.surfaces), { target: MATCH_TARGET, maxRenders: MAX_RENDERS }).candidates);
-  return Object.values(board.surfaces).filter((s) => names.has(s.name));
+function boardMatchSummary() {
+  const summary = matchSummary(Object.values(board.surfaces), { target: MATCH_TARGET, maxRenders: MAX_RENDERS });
+  const candidates = new Map();
+  const unadjustable = [];
+  for (const name of summary.candidates) {
+    const rec = board.surfaces[name];
+    const next = calibrateInput(board.color, rec.input, rec.measured.rgb);
+    if (next === rec.input.toLowerCase()) unadjustable.push(name);
+    else candidates.set(name, next.toUpperCase());
+  }
+  return { ...summary, candidates, unadjustable };
 }
 
 // Why Match better has nothing to do; names the below-target surfaces that only stopped.
-function nothingToImproveNote() {
-  const sum = matchSummary(Object.values(board.surfaces), { target: MATCH_TARGET, maxRenders: MAX_RENDERS });
+function nothingToImproveNote(sum) {
   const list = (names) => names.map((n) => LABELS[n]).join(', ');
   const parts = [];
   if (sum.stalled.length) parts.push(`${list(sum.stalled)} stopped improving below ${MATCH_TARGET}`);
   if (sum.limit.length) parts.push(`${list(sum.limit)} reached the ${MAX_RENDERS}-render limit below ${MATCH_TARGET}`);
+  if (sum.unadjustable.length) parts.push(`${list(sum.unadjustable)}: no further color adjustment is possible`);
   if (sum.unmeasured.length) parts.push(`${list(sum.unmeasured)} could not be measured`);
   return parts.length ? `Match better has nothing more to try: ${parts.join('; ')}.`
     : `Every measured surface scores ${MATCH_TARGET} or higher.`;
@@ -769,57 +795,62 @@ function updateMatchControls() {
   const button = $('#match-button');
   const save = $('#save-button');
   if (!board) { button.disabled = true; save.disabled = true; return; }
-  const candidates = matchCandidates();
+  const sum = boardMatchSummary();
+  const names = [...sum.candidates.keys()];
   const anyResult = Object.values(board.surfaces).some((s) => s.hasResult);
-  button.disabled = state.busy || candidates.length === 0;
+  button.disabled = state.busy || names.length === 0;
   save.disabled = state.busy || !anyResult;
   const note = $('#match-note');
   if (!anyResult) note.textContent = 'Match better becomes available when a result has been measured.';
-  else if (candidates.length) note.textContent = `${candidates.length} surface${candidates.length === 1 ? '' : 's'} below ${MATCH_TARGET}: ${candidates.map((s) => LABELS[s.name]).join(', ')}. Match better re-renders only those, with a corrected input color.`;
-  else note.textContent = nothingToImproveNote();
+  else if (names.length) note.textContent = `${names.length} surface${names.length === 1 ? '' : 's'} below ${MATCH_TARGET}: ${names.map((name) => LABELS[name]).join(', ')}. Match better re-renders only those, with a corrected input color.`;
+  else note.textContent = nothingToImproveNote(sum);
 }
 
 async function matchBetter() {
   if (state.busy || !board) return;
-  const candidates = matchCandidates();
-  if (!candidates.length) { say(nothingToImproveNote()); return; }
+  const sum = boardMatchSummary();
+  if (sum.candidates.size === 0) { say(nothingToImproveNote(sum)); return; }
   state.busy = true;
   updateControls();
   lastAnnounced = '';
   const payload = {};
   const requested = [];
   try {
-    renderProgress(candidates.map((s) => s.name));
+    renderProgress([...sum.candidates.keys()]);
     $('#units-line').hidden = true;
-    for (const rec of candidates) {
-      const next = calibrateInput(board.color, rec.input, rec.measured.rgb);
-      if (next.toLowerCase() === rec.input.toLowerCase()) continue; // calibration has nothing more to adjust
-      rec.pending = { input: next.toUpperCase(), garmentUploadId: null };
+    for (const [name, next] of sum.candidates) {
+      const rec = board.surfaces[name];
+      rec.pending = { input: next, garmentUploadId: null };
       requested.push(rec.name);
       setSurfaceStatus(rec.name, 'uploading');
       try {
         if (rec.name === 'outfit') {
-          rec.pending.garmentUploadId = await uploadBlob(await recolorToBlob(next));
+          rec.pending.garmentUploadId = await uploadBlob(await recolorToBlob(next, board.garment));
           payload.outfit = { uploadId: rec.uploadId, garmentUploadId: rec.pending.garmentUploadId };
         } else {
-          payload[rec.name] = { uploadId: rec.uploadId, color: next.toUpperCase() };
+          payload[rec.name] = { uploadId: rec.uploadId, color: next };
         }
       } catch (error) {
         if (error.status === 401) throw error;
         setSurfaceStatus(rec.name, 'error', `Upload failed. ${error.message}`);
       }
     }
-    for (const item of $('#progress-list').querySelectorAll('li')) if (!requested.includes(item.dataset.surface)) item.remove();
-    if (!requested.length) { say('The calibration found no further adjustment to try for these surfaces.'); return; }
     if (!Object.keys(payload).length) throw new Error('Nothing could be sent for re-rendering.');
     say(`Re-rendering ${Object.keys(payload).map((n) => LABELS[n]).join(', ')} with corrected input colors…`);
     await runColorway(payload);
-    const summary = Object.keys(payload).map((n) => {
-      const rec = board.surfaces[n];
-      const last = rec.history[rec.history.length - 1];
-      return `${LABELS[n]} ${last && last.score != null ? last.score : 'n/a'}`;
-    }).join(' · ');
-    say(`Match better finished. New scores: ${summary}.`);
+    const scores = [];
+    const failed = [];
+    for (const name of requested) {
+      const rec = board.surfaces[name];
+      if (rec.status === 'success') scores.push(`${LABELS[name]} ${rec.measured?.score ?? 'n/a'}`);
+      else failed.push(LABELS[name]);
+    }
+    if (!scores.length) {
+      say(`Match better did not produce a new result. Failed: ${failed.join(', ')}. Previous results were kept.`, true);
+    } else {
+      say(`Match better finished. New scores: ${scores.join(' · ')}.`
+        + (failed.length ? ` Failed: ${failed.join(', ')}. Their previous results were kept.` : ''));
+    }
   } catch (error) {
     for (const name of requested) {
       const rec = board.surfaces[name];

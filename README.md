@@ -35,9 +35,10 @@ external fonts, or browser frameworks.
   button re-renders only those surfaces, each with a corrected input color calculated
   in CIELAB (the next input moves by 0.8 times the measured gap, capped at 25 per
   channel). Each surface gets at most three renders and stops as soon as its score stops
-  improving, so improvement is not guaranteed and a surface can end below 85; when nothing
-  is left to try, the page names the surfaces that stopped. Surfaces at 85 or above are
-  left alone.
+  improving. The app skips a surface if the corrected input becomes the same sRGB color
+  after clipping and rounding. A surface can end below 85. When nothing is left to try,
+  the page names the surfaces that stopped. Surfaces at 85 or above are left alone. If a
+  re-render fails, the card keeps its previous result and the status identifies the failure.
 - **Outfit path.** Clothes VTO v3 tries on a garment image rather than a color, so the
   app first recolors your photo of a plain garment to the target color in the browser,
   then sends that recolored garment together with the full-body photo.
@@ -62,6 +63,9 @@ APP_PASSCODE='choose-a-private-passcode' DATA_DIR="$HOME/youcam-data" node serve
 
 Open `http://127.0.0.1:8787`, sign in with the passcode, and open `/colorway`. Pick a
 color, then add photos for the surfaces you want (see `samples/` for photos to try).
+Generate waits while a selected surface's photo is being prepared. If a replacement fails,
+the previous prepared photo stays selected. A board uses the photos selected when you
+start generation, including when its outfit is re-rendered.
 In mock mode the server makes no YouCam calls: it simulates running and success and
 returns the uploaded photo unchanged as a placeholder result, so any score shown describes your
 original photo, not a try-on, and the images are not YouCam results. Use it to explore the interface.
