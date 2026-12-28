@@ -55,6 +55,7 @@ function photoPicker({ selected = ['nail'], fetch = () => assert.fail('Unexpecte
     },
     thumbnail: () => element('#thumb-hand').src,
     generateDisabled: () => element('#generate-button').disabled,
+    planSummary: () => element('#plan-summary').textContent,
     generate: () => element('#generate-button').click(),
   };
 }
@@ -81,6 +82,16 @@ test('Generate waits while a selected photo is replacing the previous one', asyn
   assert.equal(picker.thumbnail(), 'blob:newer');
 });
 
+test('Generate can run a ready surface while a photo for an incomplete outfit is preparing', async () => {
+  const picker = photoPicker({ selected: ['nail', 'outfit'] });
+  picker.select('hand');
+  await picker.decode('hand');
+  assert.equal(picker.generateDisabled(), false);
+
+  picker.select('body', 'body');
+  assert.equal(picker.generateDisabled(), false, 'the outfit still needs a garment photo');
+  assert.match(picker.planSummary(), /needs .*garment photo/);
+});
 
 test('a board keeps the photo chosen when generation started for both face surfaces', async () => {
   const uploads = [];
