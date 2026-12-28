@@ -63,9 +63,10 @@ APP_PASSCODE='choose-a-private-passcode' DATA_DIR="$HOME/youcam-data" node serve
 
 Open `http://127.0.0.1:8787`, sign in with the passcode, and open `/colorway`. Pick a
 color, then add photos for the surfaces you want (see `samples/` for photos to try).
-Generate waits while a selected surface's photo is being prepared. If a replacement fails,
-the previous prepared photo stays selected. A board uses the photos selected when you
-start generation, including when its outfit is re-rendered.
+Generate waits for photo preparation when a selected surface has all its required photos
+chosen. A surface still missing a photo does not hold up ready surfaces. If a replacement
+fails, the previous prepared photo stays selected. A board uses the photos selected when
+you start generation, including when its outfit is re-rendered.
 In mock mode the server makes no YouCam calls: it simulates running and success and
 returns the uploaded photo unchanged as a placeholder result, so any score shown describes your
 original photo, not a try-on, and the images are not YouCam results. Use it to explore the interface.

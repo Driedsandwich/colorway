@@ -346,15 +346,17 @@ function currentPlan() {
   let preparing = false;
   for (const name of SURFACES) {
     if (!included(name)) continue;
-    const pending = PHOTO_FOR[name].filter((key) => pendingPhotos.has(key));
+    const photos = PHOTO_FOR[name];
+    const missing = photos.filter((key) => !state.photos[key] && !pendingPhotos.has(key));
+    if (missing.length > 0) {
+      waiting.push(`${LABELS[name]} (needs ${missing.map((k) => PHOTO_LABEL[k]).join(' and ')})`);
+      continue;
+    }
+    const pending = photos.filter((key) => pendingPhotos.has(key));
     if (pending.length > 0) {
       preparing = true;
       waiting.push(`${LABELS[name]} (preparing ${pending.map((k) => PHOTO_LABEL[k]).join(' and ')})`);
-      continue;
-    }
-    const missing = PHOTO_FOR[name].filter((key) => !state.photos[key]);
-    if (missing.length === 0) ready.push(name);
-    else waiting.push(`${LABELS[name]} (needs ${missing.map((k) => PHOTO_LABEL[k]).join(' and ')})`);
+    } else ready.push(name);
   }
   return { ready, waiting, preparing };
 }
