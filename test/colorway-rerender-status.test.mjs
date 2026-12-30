@@ -106,3 +106,51 @@ test('Match better reports new scores only for surfaces with a new result', asyn
   assert.match(status.textContent, /Failed: Lips/);
   assert.doesNotMatch(status.textContent, new RegExp(`Lips ${score}`));
 });
+
+test('Match better shows why the outfit upload failed when no rerender could be sent', async () => {
+  const status = element();
+  const calls = [];
+  const pixel = { width: 1, height: 1, data: [155, 33, 46, 255] };
+  const photo = { width: 24, height: 24, data: Array.from({ length: 576 }, (_, p) => {
+    const garment = p % 24 >= 8 && p % 24 < 16 && p >= 192 && p < 384;
+    return garment ? [155, 33, 46, 255] : [255, 255, 255, 255];
+  }).flat() };
+  const canvas = {
+    getContext: () => ({ getImageData: () => photo, putImageData() {} }),
+    toBlob: (callback) => callback(new Blob(['photo'], { type: 'image/jpeg' })),
+  };
+  const context = {
+    ...color, pixel, canvas, window: { addEventListener() {} },
+    ImageData: class {},
+    document: {
+      querySelector(selector) {
+        if (selector.startsWith('#progress-list li')) return null;
+        return selector === '#status' ? status : element();
+      },
+      querySelectorAll: () => [],
+      createTextNode: (text) => text,
+      createElement: (tag) => tag === 'canvas' ? canvas : element(),
+    },
+    async fetch(url) {
+      calls.push(url);
+      return { ok: false, status: 413, json: async () => ({ error: 'Request exceeds the size limit.' }) };
+    },
+  };
+
+  await runInNewContext(`${script}
+    (async () => {
+      const measured = measureColor(pixel, state.color);
+      board = { color: state.color, garment: { canvas }, surfaces: {}, cards: {} };
+      board.surfaces.outfit = { ...newRecord('outfit'), status: 'success', uploadId: 'body',
+        hasResult: true, measured, history: [{ input: board.color, score: measured.score }] };
+      board.cards.outfit = buildCard('outfit');
+      await matchBetter();
+    })()
+  `, context);
+
+  assert.deepEqual(calls, ['/api/uploads']);
+  assert.match(status.textContent, /Outfit.*Upload failed.*Request exceeds the size limit\./i);
+  assert.match(status.textContent, /Nothing was retried automatically/);
+  assert.doesNotMatch(status.textContent, /New scores/i);
+  assert.equal(status.classList.active, true);
+});

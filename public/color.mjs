@@ -222,11 +222,30 @@ function buildMask(image, tolerance) {
   return isBg.map((v) => 1 - v);
 }
 
-/** Return a new RGBA image with the garment recoloured to the target hue/chroma, keeping its lightness detail and alpha. */
+/** Share of the middle of the image (the central 30% by 30%) that the mask covers. */
+function centerCoverage(mask, width, height) {
+  let covered = 0;
+  let total = 0;
+  for (let y = Math.floor(height * 0.35); y < Math.ceil(height * 0.65); y++) {
+    for (let x = Math.floor(width * 0.35); x < Math.ceil(width * 0.65); x++) {
+      covered += mask[y * width + x] ? 1 : 0;
+      total++;
+    }
+  }
+  return total ? covered / total : 0;
+}
+
+/**
+ * Return a new RGBA image with the garment recoloured to the target hue/chroma, keeping its lightness detail and alpha.
+ * `recolored` counts the changed pixels and `centerCoverage` is the recoloured share of the middle of the image. A garment
+ * close to the background colour is mistaken for background, which leaves the middle untouched.
+ */
 export function recolorImage(image, targetHex, { mask, backgroundTolerance = 12 } = {}) {
   const { data, width, height } = image;
   const out = { data: new Uint8ClampedArray(data), width, height };
   const m = mask ?? buildMask(image, backgroundTolerance);
+  out.recolored = 0;
+  out.centerCoverage = centerCoverage(m, width, height);
   const [tL, tA, tB] = rgbToLab(hexToRgb(targetHex));
   const labs = new Map();
   let sumL = 0;
@@ -239,6 +258,7 @@ export function recolorImage(image, targetHex, { mask, backgroundTolerance = 12 
     n++;
   }
   if (n === 0) return out;
+  out.recolored = n;
   const meanL = sumL / n;
   for (const [p, L] of labs) {
     const rgb = labToRgb([clamp(tL + (L - meanL), 0, 100), tA, tB]);

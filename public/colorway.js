@@ -96,7 +96,7 @@ async function uploadBlob(blob) {
 
 // ---------------------------------------------------------------- Theme
 function luminance([r, g, b]) {
-  const f = (c) => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+  const f = (c) => { const s = c / 255; return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
   return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
 }
 const contrast = (l1, l2) => (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
@@ -106,14 +106,19 @@ function setTheme(hex) {
   const rgb = hexToRgb(hex);
   const lum = luminance(rgb);
   const inkLum = luminance([29, 27, 32]);
-  const ink = contrast(lum, 1) >= contrast(lum, inkLum) ? '#ffffff' : '#1d1b20';
+  const ink = contrast(lum, 1) >= 4.5 ? '#ffffff' : contrast(lum, inkLum) >= 4.5 ? '#1d1b20' : '#000000';
+  // Check the same bytes CSS receives, on the darker of the two text backgrounds.
+  const soft = mix(rgb, [255, 255, 255], 0.88).map(Math.round);
+  const softLum = luminance(soft);
   let text = rgb;
-  for (let t = 0; t <= 0.95 && contrast(luminance(text), 1) < 4.5; t += 0.05) text = mix(rgb, [0, 0, 0], t);
+  for (let step = 1; step <= 20 && contrast(luminance(text), softLum) < 4.5; step++) {
+    text = mix(rgb, [0, 0, 0], step / 20).map(Math.round);
+  }
   const root = document.documentElement;
   root.style.setProperty('--accent', rgbToHex(rgb));
   root.style.setProperty('--accent-ink', ink);
   root.style.setProperty('--accent-text', rgbToHex(text));
-  root.style.setProperty('--accent-soft', rgbToHex(mix(rgb, [255, 255, 255], 0.88)));
+  root.style.setProperty('--accent-soft', rgbToHex(soft));
   root.style.setProperty('--accent-line', rgbToHex(mix(rgb, [255, 255, 255], 0.6)));
 }
 
@@ -187,18 +192,18 @@ function initPhotoPicker() {
     const radius = Math.max(8, Math.round(view.width / 60));
     ctx.lineWidth = 3;
     ctx.strokeStyle = '#000';
-    ctx.beginPath(); ctx.arc(point.x, point.y, radius, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(point.x + 0.5, point.y + 0.5, radius, 0, Math.PI * 2); ctx.stroke();
     ctx.lineWidth = 1.5;
     ctx.strokeStyle = '#fff';
-    ctx.beginPath(); ctx.arc(point.x, point.y, radius, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(point.x + 0.5, point.y + 0.5, radius, 0, Math.PI * 2); ctx.stroke();
   }
 
   function sample() {
     if (!loaded) return;
     const w = Math.min(5, source.width);
     const h = Math.min(5, source.height);
-    const sx = clamp(Math.round(point.x) - 2, 0, source.width - w);
-    const sy = clamp(Math.round(point.y) - 2, 0, source.height - h);
+    const sx = clamp(point.x - 2, 0, source.width - w);
+    const sy = clamp(point.y - 2, 0, source.height - h);
     const { data } = source.getContext('2d').getImageData(sx, sy, w, h);
     const sum = [0, 0, 0];
     for (let i = 0; i < data.length; i += 4) { sum[0] += data[i]; sum[1] += data[i + 1]; sum[2] += data[i + 2]; }
@@ -219,8 +224,8 @@ function initPhotoPicker() {
       source.width = view.width = canvas.width;
       source.height = view.height = canvas.height;
       source.getContext('2d').drawImage(canvas, 0, 0);
-      point.x = Math.round(canvas.width / 2);
-      point.y = Math.round(canvas.height / 2);
+      point.x = Math.floor(canvas.width / 2);
+      point.y = Math.floor(canvas.height / 2);
       loaded = true;
       view.hidden = false;
       $('#pick-keys').hidden = false;
@@ -234,8 +239,14 @@ function initPhotoPicker() {
   view.addEventListener('pointerdown', (event) => {
     if (!loaded) return;
     const rect = view.getBoundingClientRect();
-    point.x = clamp(((event.clientX - rect.left) * view.width) / rect.width, 0, view.width - 1);
-    point.y = clamp(((event.clientY - rect.top) * view.height) / rect.height, 0, view.height - 1);
+    const style = getComputedStyle(view);
+    // Keep the fractional border in the same coordinate space as the pointer.
+    const borderX = parseFloat(style.borderLeftWidth) * rect.width / parseFloat(style.width);
+    const borderY = parseFloat(style.borderTopWidth) * rect.height / parseFloat(style.height);
+    const x = (event.clientX - rect.left - borderX) / (rect.width - 2 * borderX);
+    const y = (event.clientY - rect.top - borderY) / (rect.height - 2 * borderY);
+    point.x = clamp(Math.floor(x * view.width), 0, view.width - 1);
+    point.y = clamp(Math.floor(y * view.height), 0, view.height - 1);
     sample();
   });
   view.addEventListener('keydown', (event) => {
@@ -394,10 +405,12 @@ function recolorGarment(photo, hex, maxSide = Infinity) {
   const ctx = source.getContext('2d', { willReadFrequently: true });
   const input = ctx.getImageData(0, 0, source.width, source.height);
   const out = recolorImage(input, hex);
+  if (!out.recolored) throw new Error('The garment is too close to the background color to tell them apart. Use a photo with a contrasting background.');
   const canvas = document.createElement('canvas');
   canvas.width = out.width;
   canvas.height = out.height;
   canvas.getContext('2d').putImageData(new ImageData(out.data, out.width, out.height), 0, 0);
+  canvas.partlyRecolored = out.centerCoverage < 0.5;
   return canvas;
 }
 
@@ -441,7 +454,9 @@ async function updateGarmentPreview() {
     after.getContext('2d').drawImage(canvas, 0, 0);
     garmentCache = { hex, version: photo.version, blob: null, uploadId: null };
     $('#garment-after-caption').textContent = `After · ${hex}`;
-    note.textContent = `Recolored to ${hex}. The “After” image is what will be uploaded as your garment.`;
+    note.textContent = canvas.partlyRecolored
+      ? `Most of the middle of this photo kept its original color. If that is the garment, use a photo with a contrasting background. The “After” image is what will be uploaded as your garment.`
+      : `Recolored to ${hex}. The “After” image is what will be uploaded as your garment.`;
   } catch (error) {
     garmentCache = null;
     note.textContent = `Could not recolor the garment: ${error.message}`;
@@ -828,7 +843,7 @@ async function matchBetter() {
       try {
         if (rec.name === 'outfit') {
           rec.pending.garmentUploadId = await uploadBlob(await recolorToBlob(next, board.garment));
-          payload.outfit = { uploadId: rec.uploadId, garmentUploadId: rec.pending.garmentUploadId };
+          payload.outfit = { uploadId: rec.uploadId, garmentUploadId: rec.pending.garmentUploadId, color: next };
         } else {
           payload[rec.name] = { uploadId: rec.uploadId, color: next };
         }
@@ -837,7 +852,10 @@ async function matchBetter() {
         setSurfaceStatus(rec.name, 'error', `Upload failed. ${error.message}`);
       }
     }
-    if (!Object.keys(payload).length) throw new Error('Nothing could be sent for re-rendering.');
+    if (!Object.keys(payload).length) {
+      const reasons = requested.map((name) => `${LABELS[name]}: ${board.surfaces[name].error}`);
+      throw new Error(`${reasons.join(' ')} Nothing could be sent for re-rendering.`);
+    }
     say(`Re-rendering ${Object.keys(payload).map((n) => LABELS[n]).join(', ')} with corrected input colors…`);
     await runColorway(payload);
     const scores = [];
@@ -951,7 +969,7 @@ async function saveBoard() {
     ctx.fillStyle = m ? m.hex : '#f0edf1';
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = '#8a8690';
+    ctx.fillStyle = '#5d5a63';
     ctx.font = `500 15px ${font}`;
     ctx.fillText('target', x + cellW - 140, ty + 46);
     ctx.fillText('measured', x + cellW - 82, ty + 46);
