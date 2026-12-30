@@ -171,6 +171,27 @@ test('recolorImage: enclosed background-like pixels are recolored, alpha preserv
   assert.deepEqual(at(only, 15, 15), at(img, 15, 15));
 });
 
+test('recolorImage reports a garment that it mistook for the background', () => {
+  const size = 64;
+  const photo = (garment, background) => makeImage(size, size, (x, y) =>
+    (x >= 12 && x < 52 && y >= 12 && y < 52 ? [garment, garment, garment, 255] : [background, background, background, 255]));
+  const gray = recolorImage(photo(250, 128), '#C8102E');
+  assert.equal(gray.recolored, 1600);
+  assert.equal(gray.centerCoverage, 1);
+  const white = recolorImage(photo(250, 255), '#C8102E');
+  assert.equal(white.recolored, 0);
+  assert.equal(white.centerCoverage, 0);
+  // Only the shaded outline differs from the background.
+  const outlined = makeImage(size, size, (x, y) => {
+    const inside = (a, b) => x >= a && x < b && y >= a && y < b;
+    if (!inside(12, 52)) return [255, 255, 255, 255];
+    return x < 16 || (x < 18 && y < 40) ? [180, 180, 180, 255] : [250, 250, 250, 255];
+  });
+  const partial = recolorImage(outlined, '#C8102E');
+  assert.ok(partial.recolored > 0);
+  assert.equal(partial.centerCoverage, 0);
+});
+
 test('measureColor ignores real skin tones next to a warm red target', () => {
   const skin = [[166, 121, 101], [186, 117, 103], [205, 150, 130], [150, 95, 80]];
   const img = { data: new Uint8ClampedArray(skin.length * 4), width: skin.length, height: 1 };

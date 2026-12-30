@@ -69,7 +69,7 @@ button, input, .file-button { min-height: 44px; touch-action: manipulation; }
 .card { scroll-margin-top: var(--sticky); background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 1.4rem; }
 .card-head { display: flex; align-items: center; gap: .7rem; margin-bottom: 1rem; }
 .card-head h2 { font-size: 1.35rem; letter-spacing: -.025em; font-weight: 750; }
-.badge-num { display: inline-grid; place-items: center; width: 2rem; height: 2rem; border-radius: 50%; background: var(--accent); color: var(--accent-ink); font-weight: 800; font-size: .9rem; transition: background .25s; }
+.badge-num { display: inline-grid; place-items: center; width: 2rem; height: 2rem; border-radius: 50%; background: var(--accent); color: var(--accent-ink); font-weight: 800; font-size: .9rem; }
 .card-lede { margin-bottom: 1rem; }
 .help { font-size: .82rem; margin-top: .4rem; color: var(--muted); }
 .mini-label { margin-top: 1.1rem; margin-bottom: .45rem; font-size: .78rem; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
@@ -118,7 +118,7 @@ label { font-size: .85rem; font-weight: 700; color: var(--ink); }
 
 /* Buttons */
 button.primary, button.secondary { padding: .65rem 1.3rem; border-radius: 12px; font-weight: 750; cursor: pointer; border: 2px solid var(--accent-text); }
-button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); box-shadow: 0 4px 14px rgba(29, 27, 32, .18); transition: transform .12s, background .25s; }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); box-shadow: 0 4px 14px rgba(29, 27, 32, .18); transition: transform .12s; }
 button.primary:hover:not(:disabled) { transform: translateY(-1px); }
 button.secondary { background: #fff; color: var(--accent-text); }
 button.secondary:hover:not(:disabled) { background: var(--accent-soft); }
